@@ -55,3 +55,22 @@ object SettingsRoute
 data class OfflineAlbumDetailRoute(
     val albumId: String,
 )
+
+@Serializable
+data class NovelDetailRoute(
+    val novelId: String,
+    val previewTitle: String = "",
+    val previewAuthor: String = "",
+    val previewCover: String = "",
+)
+
+@Serializable
+data class NovelReaderRoute(
+    val ncid: String,
+    val novelId: String,
+    val novelTitle: String = "",
+    val chapterTitle: String = "",
+)
+
+@Serializable
+object FavoriteTagsRoute

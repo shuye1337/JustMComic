@@ -18,6 +18,7 @@ import coil.key.Keyer
 import coil.memory.MemoryCache
 import coil.request.Options
 import com.justmcomic.app.data.network.JmClientManager
+import com.justmcomic.jm.JmConstants
 import com.justmcomic.jm.JmImageDetail
 import okio.Buffer
 import okio.FileSystem
@@ -29,6 +30,7 @@ data class JmCoverRequest(
     val albumId: String,
     val size: String = "_3x4",
     val localCoverPath: String? = null,
+    val directImagePath: String? = null,
 )
 
 data class JmPageRequest(
@@ -38,7 +40,7 @@ data class JmPageRequest(
 
 class JmCoverKeyer : Keyer<JmCoverRequest> {
     override fun key(data: JmCoverRequest, options: Options): String =
-        "jm_cover:${data.albumId}:${data.size}:${data.localCoverPath.orEmpty()}"
+        "jm_cover:${data.albumId}:${data.size}:${data.localCoverPath.orEmpty()}:${data.directImagePath.orEmpty()}"
 }
 
 class JmPageKeyer : Keyer<JmPageRequest> {
@@ -60,7 +62,20 @@ class JmCoverFetcher(
                 dataSource = DataSource.DISK,
             )
         }
-        val bytes = clientManager.currentClient().fetchAlbumCoverBytes(data.albumId, data.size)
+        val client = clientManager.currentClient()
+        val directPath = data.directImagePath?.trim().orEmpty()
+        val bytes = if (directPath.isNotEmpty()) {
+            val url = if (directPath.startsWith("http://") || directPath.startsWith("https://")) {
+                directPath
+            } else {
+                val imgDomain = client.getImageDomainList().firstOrNull()
+                    ?: JmConstants.DEFAULT_DOMAIN_IMAGE_LIST.first()
+                "${JmConstants.PROTOCOL_HTTPS}$imgDomain/${directPath.trimStart('/')}"
+            }
+            client.fetchImageBytes(url)
+        } else {
+            client.fetchAlbumCoverBytes(data.albumId, data.size)
+        }
         val buffer = Buffer().write(bytes)
         return SourceResult(
             source = ImageSource(buffer, options.context),

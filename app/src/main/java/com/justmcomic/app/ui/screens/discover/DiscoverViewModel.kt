@@ -17,6 +17,8 @@ import com.justmcomic.jm.JmOrderBy
 import com.justmcomic.jm.JmPromoteListPage
 import com.justmcomic.jm.JmSerializationType
 import com.justmcomic.jm.JmTimeRange
+import com.justmcomic.jm.JmWeekInfo
+import com.justmcomic.jm.JmWeekType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -30,11 +32,20 @@ import kotlinx.coroutines.launch
 
 enum class DiscoverSubTab(val title: String) {
     PROMOTE("推荐"),
+    WEEK("每周必看"),
     RANKING("排行"),
     CATEGORY("分类"),
     SERIALIZATION("连载"),
     LATEST("最新"),
 }
+
+data class WeekFilterState(
+    val info: JmWeekInfo? = null,
+    val selectedCategoryId: String? = null,
+    val selectedType: String = JmWeekType.MANGA.value,
+    val isLoadingMeta: Boolean = false,
+    val metaError: UiErrorInfo? = null,
+)
 
 enum class RankingPeriod(val title: String) {
     DAY("日榜"),
@@ -83,6 +94,9 @@ class DiscoverViewModel(
 
     private val _serializationFilter = MutableStateFlow(SerializationFilterState())
     val serializationFilter: StateFlow<SerializationFilterState> = _serializationFilter.asStateFlow()
+
+    private val _weekFilter = MutableStateFlow(WeekFilterState())
+    val weekFilter: StateFlow<WeekFilterState> = _weekFilter.asStateFlow()
 
     val isApiMode: StateFlow<Boolean> = clientManager.clientFlow
         .map { clientManager.isApiMode }
@@ -158,6 +172,25 @@ class DiscoverViewModel(
         res.toPagedResult()
     }
 
+    val weekController = PagedListController<JmAlbumSummary>(
+        scope = viewModelScope,
+        startPageProvider = { 1 },
+        itemKey = { it.id },
+        onError = clientManager::handleAuthExceptionIfNeeded,
+    ) { page ->
+        val wf = _weekFilter.value
+        val res = clientManager.currentClient().weekFilter(
+            categoryId = wf.selectedCategoryId,
+            weekType = wf.selectedType,
+            page = page,
+        )
+        PagedPageResult(
+            items = res.items,
+            hasMore = clientManager.isApiMode && page < res.pageCount,
+            total = res.total,
+        )
+    }
+
     init {
         loadHome(showRefreshing = false)
     }
@@ -167,10 +200,56 @@ class DiscoverViewModel(
             DiscoverSubTab.PROMOTE -> if (_homeState.value.homePage == null && !_homeState.value.isLoading) {
                 loadHome(showRefreshing = false)
             }
+            DiscoverSubTab.WEEK -> ensureWeekLoaded()
             DiscoverSubTab.RANKING -> rankingController.ensureLoaded()
             DiscoverSubTab.CATEGORY -> categoryController.ensureLoaded()
             DiscoverSubTab.SERIALIZATION -> serializationController.ensureLoaded()
             DiscoverSubTab.LATEST -> latestController.ensureLoaded()
+        }
+    }
+
+    fun ensureWeekLoaded() {
+        val current = _weekFilter.value
+        if (current.info != null) {
+            weekController.ensureLoaded()
+            return
+        }
+        if (current.isLoadingMeta) return
+        _weekFilter.value = current.copy(isLoadingMeta = true, metaError = null)
+        viewModelScope.launch {
+            try {
+                val info = clientManager.currentClient().getWeek()
+                val defaultCatId = info.categories.firstOrNull()?.id
+                val defaultType = info.types.firstOrNull()?.id ?: JmWeekType.MANGA.value
+                _weekFilter.value = WeekFilterState(
+                    info = info,
+                    selectedCategoryId = defaultCatId,
+                    selectedType = defaultType,
+                    isLoadingMeta = false,
+                    metaError = null,
+                )
+                weekController.resetAndLoad()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                clientManager.handleAuthExceptionIfNeeded(t)
+                _weekFilter.value = _weekFilter.value.copy(
+                    isLoadingMeta = false,
+                    metaError = JmErrorMapper.map(t),
+                )
+            }
+        }
+    }
+
+    fun updateWeekFilter(categoryId: String? = null, weekType: String? = null) {
+        val cur = _weekFilter.value
+        val next = cur.copy(
+            selectedCategoryId = categoryId ?: cur.selectedCategoryId,
+            selectedType = weekType ?: cur.selectedType,
+        )
+        if (next != cur) {
+            _weekFilter.value = next
+            weekController.resetAndLoad()
         }
     }
 
@@ -190,8 +269,11 @@ class DiscoverViewModel(
                     homeDeferred.await() to tagsDeferred.await()
                 }
                 val mergedTags = tags.ifEmpty { home.hotTags }
+                val filteredHome = home.copy(
+                    sections = home.sections.filterNot { it.type.equals("library", ignoreCase = true) },
+                )
                 _homeState.value = HomePromoteUiState(
-                    homePage = home,
+                    homePage = filteredHome,
                     hotTags = mergedTags,
                     isLoading = false,
                     isRefreshing = false,
@@ -229,9 +311,16 @@ class DiscoverViewModel(
         timeRange: JmTimeRange? = null,
     ) {
         val cur = _categoryFilter.value
+        val nextCat = category ?: cur.category
+        val allowedSubs = JmDisplayLabels.subCategoriesFor(nextCat, clientManager.isApiMode)
+        val resolvedSub = if (nextCat != cur.category && subCategory !in allowedSubs) {
+            null
+        } else {
+            subCategory
+        }
         val next = cur.copy(
-            category = category ?: cur.category,
-            subCategory = subCategory,
+            category = nextCat,
+            subCategory = resolvedSub,
             orderBy = orderBy ?: cur.orderBy,
             timeRange = timeRange ?: cur.timeRange,
         )

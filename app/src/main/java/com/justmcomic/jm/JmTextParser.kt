@@ -103,6 +103,23 @@ object JmTextParser {
     private val patternCardLikes = Regex("""<span[^>]*id="albim_likes_\d+"[^>]*>([^<]*)</span>""")
     private val patternCardAuthorBlock = Regex("""<div class="title-truncate[^"]*">([\s\S]*?)</div>""")
     private val patternCardUpdateBadge = Regex("""<div class="label-sub"[^>]*>""")
+    private val patternSearchPaginationTotal = Regex("""class=["'][^"']*\bsearch-pagination-total\b[^"']*["'][^>]*>[\s\S]*?共\s*([\d,]+)\s*部""")
+    private val patternWeekCategoryList = Regex(
+        """<li class="week-time-item[^"]*">\s*<a[^>]*href="/week/(\d+)[^"]*"[^>]*>\s*<p class="week-title">([\s\S]*?)</p>\s*<p class="week-time">([\s\S]*?)</p>"""
+    )
+    private val patternWeekTypeNav = Regex("""<ul[^>]*\bnav-pills\b[^>]*>([\s\S]*?)</ul>""")
+    private val patternWeekTypeItem = Regex("""<a[^>]*href="/week(?:/\d+)?\?type=([^"&]+)[^"]*"[^>]*>([\s\S]*?)</a>""")
+    private val patternWeekAlbumBlock = Regex("""<div class="video-text-block[^>]*>([\s\S]*?)(?=<div class="video-text-block|$)""")
+    private val patternTrackingForm = Regex("""<form\b[^>]*\bid=["']watch_form["'][^>]*>([\s\S]*?)</form>""")
+    private val patternTrackingTotal = Regex("""[總总][數数]\s*[:：]\s*(\d+)""")
+    private val patternRelatedComicsBlock = Regex("""<div[^>]*\bid=["']related_comics["'][^>]*>([\s\S]*)""")
+    private val patternHtmlParagraph = Regex("""<p\b[^>]*>([\s\S]*?)</p>""", RegexOption.IGNORE_CASE)
+    private val patternUserHeaderUsername = Regex("""class=["'][^"']*\bheader-username\b[^"']*["'][^>]*>([\s\S]*?)</div>""")
+    private val patternUserHeaderAvatar = Regex("""<img[^>]*class=["'][^"']*\bheader-personal-avatar\b[^"']*["'][^>]*(?:src|data-src|data-original)=["']([^"']*)["']""")
+    private val patternUserCurrentTitle = Regex("""class=["'][^"']*\buser-current-title\b[^"']*["'][^>]*>([\s\S]*?)</div>""")
+    private val patternUserProfileExp = Regex("""class=["'][^"']*\bheader-profile-exp\b[^"']*["'][^>]*>([\s\S]*?)</div>""")
+    private val patternUserProfileRow = Regex("""class=["'][^"']*\bheader-profile-row\b[^"']*["'][^>]*>([\s\S]*?)</div>""")
+    private val patternWhitespace = Regex("""\s+""")
 
     const val HTML_AJAX_ADD_FAVORITE_AUTH_MSG = "您需要登錄到喜愛的圖片"
     const val HTML_AJAX_DEL_FAVORITE_AUTH_MSG = "刪除漫畫，請登入"
@@ -280,6 +297,14 @@ object JmTextParser {
             }
         }
         throw JmJsonException("未解析出 json 数据: ${limitText(respText, 200)}", responseBody = respText)
+    }
+
+    fun tryParseJsonArray(respText: String): JsonArray {
+        val text = respText.trim().trimStart('\uFEFF')
+        if (text.startsWith('[') && text.endsWith(']')) {
+            return json.parseToJsonElement(text).jsonArray
+        }
+        throw JmJsonException("未解析出 json 数组: ${limitText(respText, 200)}", responseBody = respText)
     }
 
     // ==================== API JSON Adapters ====================
@@ -632,6 +657,7 @@ object JmTextParser {
             actors = actors,
             authors = authors,
             tags = tags,
+            relatedList = parseHtmlRelatedComics(html),
             description = description,
             isFavorite = isFavorite,
             liked = liked,
@@ -671,10 +697,14 @@ object JmTextParser {
                 rawText = html,
             )
         }
-        val narrowed = patternSearchShortenFor.find(html)?.groupValues?.get(1)
-            ?: throw JmParseException("未匹配到搜索结果", patternSearchShortenFor.pattern, html)
+        val narrowed = patternSearchShortenFor.find(html)?.groupValues?.get(1) ?: html
+        val paginationTotal = patternSearchPaginationTotal.find(html)?.groupValues?.get(1)
+            ?.replace(",", "")?.toIntOrNull()
+        val legacyTotal = patternSearchTotal.find(narrowed)?.groupValues?.get(1)?.toIntOrNull()
+        if (paginationTotal == null && legacyTotal == null && patternSearchShortenFor.find(html) == null) {
+            throw JmParseException("未匹配到搜索结果", patternSearchShortenFor.pattern, html)
+        }
 
-        val total = patternSearchTotal.find(narrowed)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         val items = patternSearchAlbumInfo.findAll(narrowed).map { m ->
             val albumId = m.groupValues[1]
             val title = m.groupValues[2]
@@ -682,12 +712,15 @@ object JmTextParser {
             val tags = patternSearchTags.findAll(tagText).map { it.groupValues[1] }.toList()
             JmAlbumSummary(id = albumId, name = title, tags = tags)
         }.toList()
+        val total = paginationTotal ?: legacyTotal ?: items.size
 
         return JmSearchPage(items = items, total = total, pageNumber = pageNumber)
     }
 
     fun parseHtmlCategoryPage(html: String, pageNumber: Int? = null): JmCategoryPage {
-        val total = patternSearchTotal.find(html)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val paginationTotal = patternSearchPaginationTotal.find(html)?.groupValues?.get(1)
+            ?.replace(",", "")?.toIntOrNull()
+        val total = paginationTotal ?: patternSearchTotal.find(html)?.groupValues?.get(1)?.toIntOrNull() ?: 0
         val items = patternCategoryAlbumInfo.findAll(html).map { m ->
             val albumId = m.groupValues[1]
             val title = m.groupValues[2]
@@ -840,6 +873,312 @@ object JmTextParser {
             status = if (success) "success" else "error",
             likes = likes,
         )
+    }
+
+    // ==================== 94d2edf & Novel Parsers ====================
+
+    fun parseApiWeekInfo(data: JsonObject): JmWeekInfo {
+        val rawCategories = data["categories"] as? JsonArray ?: JsonArray(emptyList())
+        val categories = rawCategories.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val id = obj.str("id")
+            if (id.isEmpty()) return@mapNotNull null
+            JmWeekCategory(
+                id = id,
+                title = obj.str("title"),
+                time = obj.str("time"),
+            )
+        }
+        val rawTypes = data["type"] as? JsonArray ?: JsonArray(emptyList())
+        val types = rawTypes.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val id = obj.str("id")
+            val title = obj.str("title").trim()
+            if (id.isEmpty() || id == "hanman" || title.isEmpty()) return@mapNotNull null
+            JmWeekTypeOption(id = id, title = title)
+        }
+        return JmWeekInfo(categories = categories, types = types)
+    }
+
+    fun parseApiWeekPage(data: JsonObject, page: Int? = null): JmWeekPage {
+        val total = data.int("total", 0)
+        val arr = data["list"] as? JsonArray ?: JsonArray(emptyList())
+        val items = parseApiSummaryList(arr)
+        return JmWeekPage(items = items, total = total, pageNumber = page)
+    }
+
+    fun parseHtmlWeekInfo(html: String): JmWeekInfo {
+        val categories = patternWeekCategoryList.findAll(html).map { m ->
+            JmWeekCategory(
+                id = m.groupValues[1],
+                title = unescapeHtmlEntities(htmlToPlainText(m.groupValues[2])).trim(),
+                time = patternWhitespace.replace(unescapeHtmlEntities(htmlToPlainText(m.groupValues[3])), " ").trim(),
+            )
+        }.toList()
+        if (categories.isEmpty()) {
+            throw JmParseException("未匹配到每周必看期数列表", patternWeekCategoryList.pattern, html)
+        }
+        var types: List<JmWeekTypeOption> = emptyList()
+        for (nav in patternWeekTypeNav.findAll(html)) {
+            val matched = patternWeekTypeItem.findAll(nav.groupValues[1]).mapNotNull { m ->
+                val tid = m.groupValues[1].trim()
+                val title = unescapeHtmlEntities(htmlToPlainText(m.groupValues[2])).trim()
+                if (tid.isEmpty() || title.isEmpty()) null else JmWeekTypeOption(tid, title)
+            }.toList()
+            if (matched.isNotEmpty()) {
+                types = matched
+                break
+            }
+        }
+        return JmWeekInfo(categories = categories, types = types)
+    }
+
+    fun parseHtmlWeekPage(html: String, page: Int? = null): JmWeekPage {
+        if (!patternWeekCategoryList.containsMatchIn(html)) {
+            throw JmParseException("未匹配到每周必看页面内容", patternWeekCategoryList.pattern, html)
+        }
+        val items = patternWeekAlbumBlock.findAll(html).mapNotNull { m ->
+            val block = m.groupValues[1]
+            val id = patternCardAlbumLink.find(block)?.groupValues?.get(1) ?: return@mapNotNull null
+            val image = patternCardImageAttr.find(block)?.groupValues?.get(1).orEmpty()
+            val titleNode = Regex("""<(?:p|span)\s+class=["'][^"']*\bvideo-title\b[^"']*["'][^>]*>([\s\S]*?)</(?:p|span)>""")
+                .find(block)?.groupValues?.get(1)
+                ?: patternCardTitleAttr.find(block)?.groupValues?.get(1)
+                .orEmpty()
+            val name = unescapeHtmlEntities(htmlToPlainText(titleNode)).trim()
+            val authorBlock = Regex("""<(?:p|div)\s+class=["'][^"']*\btitle-truncate\b(?![^"']*\btags\b)[^"']*["'][^>]*>([\s\S]*?)</(?:p|div)>""")
+                .find(block)?.groupValues?.get(1).orEmpty()
+            val authors = patternSearchTags.findAll(authorBlock)
+                .map { unescapeHtmlEntities(it.groupValues[1]).trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString(", ")
+            val tagBlock = Regex("""<div\s+class=["'][^"']*\btitle-truncate\s+tags\b[^"']*["'][^>]*>([\s\S]*?)</div>""")
+                .find(block)?.groupValues?.get(1).orEmpty()
+            val tags = patternSearchTags.findAll(tagBlock)
+                .map { unescapeHtmlEntities(it.groupValues[1]).trim() }
+                .filter { it.isNotEmpty() }
+                .toList()
+            JmAlbumSummary(
+                id = id,
+                name = name,
+                author = authors,
+                image = image,
+                tags = tags,
+            )
+        }.toList()
+        return JmWeekPage(items = items, total = items.size, pageNumber = page)
+    }
+
+    fun parseApiTrackingPage(elem: JsonElement, page: Int? = null): JmTrackingPage {
+        return when (elem) {
+            is JsonArray -> {
+                val items = parseApiSummaryList(elem)
+                JmTrackingPage(items = items, total = items.size, pageNumber = page)
+            }
+            is JsonObject -> {
+                val arr = (elem["item"] as? JsonArray)
+                    ?: (elem["list"] as? JsonArray)
+                    ?: (elem["content"] as? JsonArray)
+                    ?: JsonArray(emptyList())
+                val items = parseApiSummaryList(arr)
+                val total = elem.intOrNull("totalCnt") ?: elem.intOrNull("total") ?: items.size
+                JmTrackingPage(items = items, total = total, pageNumber = page)
+            }
+            else -> JmTrackingPage(items = emptyList(), total = 0, pageNumber = page)
+        }
+    }
+
+    fun parseHtmlTrackingPage(html: String, page: Int? = null): JmTrackingPage {
+        val watchFormMatch = patternTrackingForm.find(html)
+            ?: throw JmParseException("未匹配到追更列表页面", patternTrackingForm.pattern, html)
+        val formBody = watchFormMatch.groupValues[1]
+        val cardChunks = formBody.split(Regex("""(?=<div\s+class=["'][^"']*\b(?:list-col|row)\b[^"']*["'])"""))
+        val items = ArrayList<JmAlbumSummary>()
+        for (chunk in cardChunks) {
+            val id = patternCardAlbumLink.find(chunk)?.groupValues?.get(1) ?: continue
+            val image = patternCardImageAttr.find(chunk)?.groupValues?.get(1).orEmpty()
+            val titleRaw = Regex("""class=["'][^"']*\b(?:image-item-text|video-title)\b[^"']*["'][^>]*>([\s\S]*?)</""")
+                .find(chunk)?.groupValues?.get(1)
+                ?: patternCardTitleAttr.find(chunk)?.groupValues?.get(1)
+                .orEmpty()
+            val name = unescapeHtmlEntities(htmlToPlainText(titleRaw)).trim()
+            val authorBlock = patternCardAuthorBlock.find(chunk)?.groupValues?.get(1).orEmpty()
+            val author = patternSearchTags.findAll(authorBlock)
+                .map { unescapeHtmlEntities(it.groupValues[1]).trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString(", ")
+            items.add(JmAlbumSummary(id = id, name = name, author = author, image = image))
+        }
+        val total = patternTrackingTotal.find(html)?.groupValues?.get(1)?.toIntOrNull()
+        val nextMarker = page?.let { "page=${it + 1}" }
+        val hasNextPage = nextMarker != null && html.contains(nextMarker)
+        return if (total != null) {
+            JmTrackingPage(items = items, total = total, pageNumber = page)
+        } else {
+            JmTrackingPage(items = items, total = items.size, pageNumber = page, hasNextPage = hasNextPage)
+        }
+    }
+
+    fun parseApiUserProfile(data: JsonObject): JmUserProfile {
+        val fields = linkedMapOf<String, String>()
+        for ((key, value) in data) {
+            if (key in JmConstants.USER_PROFILE_EXCLUDED_KEYS) continue
+            val text = when (value) {
+                is JsonPrimitive -> value.contentOrNull.orEmpty()
+                else -> value.toString()
+            }
+            if (text.isNotEmpty()) {
+                fields[key] = text
+            }
+        }
+        return JmUserProfile(
+            userId = data.str("uid").ifEmpty { data.str("id") },
+            username = data.str("username").ifEmpty { data.str("fname") },
+            avatar = data.str("avatar").ifEmpty { data.str("photo") },
+            level = data.str("level").ifEmpty { data.str("level_name") },
+            exp = data.str("exp"),
+            fields = fields,
+        )
+    }
+
+    fun parseHtmlUserProfile(html: String): JmUserProfile {
+        val headerUserRaw = patternUserHeaderUsername.find(html)?.groupValues?.get(1).orEmpty()
+        val username = patternWhitespace.replace(unescapeHtmlEntities(htmlToPlainText(headerUserRaw)), " ").trim()
+        val avatar = patternUserHeaderAvatar.find(html)?.groupValues?.get(1).orEmpty().trim()
+        val level = patternUserCurrentTitle.find(html)?.groupValues?.get(1)
+            ?.let { patternWhitespace.replace(unescapeHtmlEntities(htmlToPlainText(it)), " ").trim() }
+            .orEmpty()
+        val exp = patternUserProfileExp.find(html)?.groupValues?.get(1)
+            ?.let { patternWhitespace.replace(unescapeHtmlEntities(htmlToPlainText(it)), " ").trim() }
+            .orEmpty()
+        if (username.isEmpty() && level.isEmpty() && !html.contains("header-profile-rows")) {
+            throw JmParseException("未匹配到用户资料页面", patternUserHeaderUsername.pattern, html)
+        }
+        val fields = linkedMapOf<String, String>()
+        for (rowMatch in patternUserProfileRow.findAll(html)) {
+            val rowHtml = rowMatch.groupValues[1]
+            val keyRaw = Regex("""(?:class=["'][^"']*\bheader-profile-row-name\b[^"']*["'][^>]*>([\s\S]*?)</|<label[^>]*>([\s\S]*?)</label>)""")
+                .find(rowHtml)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }.orEmpty()
+            val valRaw = Regex("""(?:class=["'][^"']*\bheader-profile-row-value\b[^"']*["'][^>]*>([\s\S]*?)</|<span[^>]*>([\s\S]*?)</span>)""")
+                .find(rowHtml)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }.orEmpty()
+            val key = patternWhitespace.replace(unescapeHtmlEntities(htmlToPlainText(keyRaw)), " ").trim()
+            if (key.isEmpty() || key in JmConstants.USER_PROFILE_EXCLUDED_KEYS) continue
+            val value = patternWhitespace.replace(unescapeHtmlEntities(htmlToPlainText(valRaw)), " ").trim()
+            fields[key] = value
+        }
+        return JmUserProfile(
+            username = username,
+            avatar = avatar,
+            level = level,
+            exp = exp,
+            fields = fields,
+        )
+    }
+
+    fun parseApiFavoriteTags(elem: JsonElement): List<String> = parseApiHotTags(elem)
+
+    fun parseHtmlRelatedComics(html: String): List<JmRelatedAlbum> {
+        val block = patternRelatedComicsBlock.find(html)?.groupValues?.get(1) ?: return emptyList()
+        val cards = block.split(Regex("""(?=<div\b)"""))
+        val seenIds = LinkedHashSet<String>()
+        val result = ArrayList<JmRelatedAlbum>()
+        for (card in cards) {
+            val id = patternCardAlbumLink.find(card)?.groupValues?.get(1) ?: continue
+            if (!seenIds.add(id)) continue
+            val image = patternCardImageAttr.find(card)?.groupValues?.get(1).orEmpty()
+            val h3 = Regex("""<h3[^>]*>([\s\S]*?)</h3>""").find(card)?.groupValues?.get(1)
+            val spanTitle = patternCardVideoTitle.find(card)?.groupValues?.get(1)
+            val name = unescapeHtmlEntities(htmlToPlainText((h3 ?: spanTitle ?: patternCardTitleAttr.find(card)?.groupValues?.get(1)).orEmpty())).trim()
+            val authorBlock = Regex("""<div[^>]*class=["'][^"']*\btitle-truncate\b(?![^"']*\btags\b)[^"']*["'][^>]*>([\s\S]*?)</div>""")
+                .find(card)?.groupValues?.get(1).orEmpty()
+            val authors = patternSearchTags.findAll(authorBlock)
+                .map { unescapeHtmlEntities(it.groupValues[1]).trim() }
+                .filter { it.isNotEmpty() }
+                .joinToString(", ")
+            result.add(JmRelatedAlbum(id = id, name = name, author = authors, image = image))
+        }
+        return result
+    }
+
+    fun parseApiNovelDetail(data: JsonObject): JmNovelDetail {
+        val novelId = data.str("id")
+        val rawDesc = data.str("description")
+        val description = htmlToPlainText(rawDesc).lines()
+            .joinToString("\n") { it.trim() }
+            .trim()
+        val seriesArr = data["series"] as? JsonArray ?: JsonArray(emptyList())
+        val chapters = seriesArr.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val ncid = obj.str("NCID").ifEmpty { obj.str("ncid") }
+            if (ncid.isEmpty()) return@mapNotNull null
+            JmNovelChapter(
+                id = obj.str("id"),
+                ncid = ncid,
+                title = obj.str("title").ifEmpty { obj.str("name") }.trim(),
+                sort = obj.int("sort", 0),
+                needBuy = obj.bool("is_need_buy_nc", false),
+                isBuyOk = obj.bool("is_buy_ok", false),
+                isNew = obj.bool("new", false),
+            )
+        }.sortedBy { it.sort }
+        val relatedArr = data["related_list"] as? JsonArray ?: JsonArray(emptyList())
+        val related = relatedArr.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val rid = obj.str("id")
+            if (rid.isEmpty()) return@mapNotNull null
+            JmRelatedAlbum(
+                id = rid,
+                name = obj.str("name").ifEmpty { obj.str("title") },
+                author = obj.str("author"),
+                description = obj.str("description"),
+                image = obj.str("image"),
+            )
+        }
+        val views = data.strOrNull("total_views")?.replace(",", "")?.toLongOrNull() ?: 0L
+        val likes = data.strOrNull("likes")?.replace(",", "")?.toLongOrNull() ?: 0L
+        val rawAdd = data.str("addtime")
+        val addTime = rawAdd.toLongOrNull()?.let { formatDateYmd(it) } ?: rawAdd
+        val rawUpdate = data.str("update_time")
+        val updateTime = rawUpdate.toLongOrNull()?.let { formatDateYmd(it) } ?: rawUpdate
+        return JmNovelDetail(
+            novelId = novelId,
+            title = data.str("name").ifEmpty { data.str("title") }.trim(),
+            author = data.str("author").trim(),
+            coverPath = data.str("images").ifEmpty { data.str("image") }.trim(),
+            description = description,
+            serialStatus = data.str("serial_status"),
+            views = views,
+            likes = likes,
+            addTime = addTime,
+            updateTime = updateTime,
+            tags = data.strList("tags"),
+            chapters = chapters,
+            relatedList = related,
+        )
+    }
+
+    fun parseApiNovelChapter(ncid: String, data: JsonObject): JmNovelChapterContent {
+        val rawContent = data.str("content")
+        val paragraphs = splitHtmlParagraphs(rawContent)
+        return JmNovelChapterContent(
+            ncid = ncid,
+            title = data.str("name").ifEmpty { data.str("title") }.trim(),
+            rawContent = rawContent,
+            paragraphs = paragraphs,
+        )
+    }
+
+    fun splitHtmlParagraphs(html: String): List<String> {
+        if (html.isBlank()) return emptyList()
+        val pMatches = patternHtmlParagraph.findAll(html)
+            .map { htmlToPlainText(it.groupValues[1]).trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
+        if (pMatches.isNotEmpty()) return pMatches
+        return htmlToPlainText(html)
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
     }
 
     internal fun parseHtmlAlbumCards(html: String): List<JmAlbumSummary> {

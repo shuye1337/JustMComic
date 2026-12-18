@@ -7,6 +7,8 @@ import java.net.Proxy
  */
 enum class JmOrderBy(val value: String) {
     LATEST("mr"),
+    /** Mobile API only. */
+    OLD("old"),
     VIEW("mv"),
     PICTURE("mp"),
     LIKE("tf"),
@@ -47,22 +49,39 @@ enum class JmCategory(val value: String) {
     ANOTHER("another"),
     HANMAN("hanman"),
     MEIMAN("meiman"),
+    ANOTHER_COSPLAY("another_cosplay"),
     DOUJIN_COSPLAY("doujin_cosplay"),
     THREE_D("3D"),
     ENGLISH_SITE("english_site"),
 }
 
 /**
- * Secondary categories (supported by HTML client; ignored by mobile API client).
+ * Secondary categories (HTML routes by `/albums/{cat}_sub_{sub}`; mobile API concatenates `{cat}_{sub}`).
  */
 object JmSubCategory {
     const val CHINESE = "chinese"
     const val JAPANESE = "japanese"
+    const val NO_MOSAIC = "no_mosaic"
+    const val COLORING = "coloring"
     const val ANOTHER_OTHER = "other"
     const val ANOTHER_3D = "3d"
     const val ANOTHER_COSPLAY = "cosplay"
     const val DOUJIN_CG = "CG"
     const val SINGLE_YOUTH = "youth"
+    const val MEIMAN_18SCAN = "18scan"
+    const val MEIMAN_MANHWA = "manhwa"
+    const val MEIMAN_COMIC = "comic"
+    const val MEIMAN_OTHER = "other"
+    const val MEIMAN_IRODORI = "irodori"
+    const val MEIMAN_FAKKU = "fakku"
+}
+
+/**
+ * Filter types for `/week` weekly must-see recommendations.
+ */
+enum class JmWeekType(val value: String) {
+    MANGA("manga"),
+    ANOTHER("another"),
 }
 
 /**
@@ -97,6 +116,9 @@ object JmConstants {
     const val PAGE_SIZE_PROMOTE_LIST = 30
     const val PAGE_SIZE_LATEST = 30
     const val PAGE_SIZE_FAVORITE = 20
+    const val PAGE_SIZE_WEEK = 20
+    const val PAGE_SIZE_TRACKING = 20
+    const val PAGE_SIZE_SERIALIZATION = 40
     const val PAGE_SIZE_COMMENT = 10
 
     const val SCRAMBLE_220980 = 220980
@@ -195,6 +217,24 @@ object JmConstants {
         "已经签到",
         "已打卡",
     )
+
+    val API_DAILY_SUCCESS_KEYWORDS: List<String> = listOf(
+        "Jcoin",
+        "EXP",
+        "成功",
+        "補簽成功",
+        "补签成功",
+    )
+
+    val API_AUTH_REQUIRED_KEYWORDS: List<String> = listOf(
+        "請先登入",
+        "请先登入",
+        "请先登录",
+        "尚未登入",
+        "尚未登录",
+    )
+
+    val USER_PROFILE_EXCLUDED_KEYS: Set<String> = setOf("password", "password_confirm")
 
     fun newHtmlHeaders(domain: String = "18comic.vip"): Map<String, String> {
         val headers = HTML_HEADERS_TEMPLATE.toMutableMap()

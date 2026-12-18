@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -342,19 +343,26 @@ class JmApiClient(
         time: JmTimeRange,
         category: JmCategory,
         subCategory: String?,
+        year: Int?,
+        month: Int?,
     ): JmSearchPage {
         ensureInitialized()
-        val cacheKey = "search:$searchQuery:$page:${target.mainTag}:${orderBy.value}:${time.value}"
+        val cacheKey = "search:$searchQuery:$page:${target.mainTag}:${orderBy.value}:${time.value}:$year:$month"
         return cached(cacheKey) {
+            val query = buildMap {
+                put("main_tag", target.mainTag.toString())
+                put("search_query", searchQuery)
+                put("page", page.toString())
+                put("o", orderBy.value)
+                put("t", time.value)
+                if (year != null) {
+                    put("y", year.toString())
+                    if (month != null) put("m", month.toString())
+                }
+            }
             val (_, dataObj) = requestApiObject(
                 path = API_SEARCH,
-                queryParams = mapOf(
-                    "main_tag" to target.mainTag.toString(),
-                    "search_query" to searchQuery,
-                    "page" to page.toString(),
-                    "o" to orderBy.value,
-                    "t" to time.value,
-                ),
+                queryParams = query,
             )
             val redirectAid = (dataObj["redirect_aid"] as? JsonPrimitive)?.contentOrNull
             if (!redirectAid.isNullOrBlank()) {
@@ -373,16 +381,165 @@ class JmApiClient(
     ): JmCategoryPage {
         ensureInitialized()
         val o = if (time != JmTimeRange.ALL) "${orderBy.value}_${time.value}" else orderBy.value
+        val effectiveCategory = if (!subCategory.isNullOrBlank() && category != JmCategory.ALL) {
+            "${category.value}_${subCategory}"
+        } else {
+            category.value
+        }
         val (_, dataObj) = requestApiObject(
             path = API_CATEGORIES_FILTER,
             queryParams = mapOf(
                 "page" to page.toString(),
                 "order" to "",
-                "c" to category.value,
+                "c" to effectiveCategory,
                 "o" to o,
             ),
         )
         return JmTextParser.parseApiSearchPage(dataObj, page)
+    }
+
+    override suspend fun getWeek(): JmWeekInfo {
+        ensureInitialized()
+        val (_, dataObj) = requestApiObject(path = API_WEEK)
+        return JmTextParser.parseApiWeekInfo(dataObj)
+    }
+
+    override suspend fun weekFilter(
+        categoryId: String?,
+        weekType: String,
+        page: Int,
+    ): JmWeekPage {
+        require(page >= 1) { "页码必须大于等于 1: $page" }
+        ensureInitialized()
+        val (_, dataObj) = requestApiObject(
+            path = API_WEEK_FILTER,
+            queryParams = mapOf(
+                "id" to categoryId.orEmpty(),
+                "type" to weekType,
+                "page" to page.toString(),
+            ),
+        )
+        return JmTextParser.parseApiWeekPage(dataObj, page)
+    }
+
+    override suspend fun albumTracking(
+        page: Int,
+        username: String,
+    ): JmTrackingPage {
+        require(page >= 1) { "页码必须大于等于 1: $page" }
+        ensureInitialized()
+        val (_, elem) = requestApiElement(
+            path = API_ALBUM_TRACKING,
+            method = JmHttpRequest.Method.POST,
+            formBody = mapOf("page" to page.toString()),
+        )
+        return JmTextParser.parseApiTrackingPage(elem, page)
+    }
+
+    override suspend fun isAlbumTracked(albumId: String): Boolean {
+        ensureInitialized()
+        val aid = JmTextParser.parseToJmId(albumId)
+        val (_, elem) = requestApiElement(
+            path = API_ALBUM_SERTRACKING,
+            queryParams = mapOf("id" to aid),
+        )
+        return when (elem) {
+            is JsonPrimitive -> elem.booleanOrNull
+                ?: elem.contentOrNull?.let { it == "true" || it == "1" }
+                ?: false
+            is JsonObject -> (elem["is_tracking"] as? JsonPrimitive)?.booleanOrNull
+                ?: (elem["tracking"] as? JsonPrimitive)?.booleanOrNull
+                ?: false
+            else -> false
+        }
+    }
+
+    override suspend fun toggleAlbumTracking(albumId: String): Boolean {
+        ensureInitialized()
+        val aid = JmTextParser.parseToJmId(albumId)
+        requestApiAction(
+            path = API_ALBUM_SERTRACKING,
+            formBody = mapOf("id" to aid),
+        )
+        return true
+    }
+
+    override suspend fun getUserProfile(
+        userId: String?,
+        username: String,
+    ): JmUserProfile {
+        ensureInitialized()
+        val resolvedUid = userId?.takeIf { it.isNotBlank() } ?: currentUserId
+            ?: throw JmException("读取用户资料需要传入 userId 参数，或者先登录账号")
+        val (_, dataObj) = requestApiObject(path = "$API_USEREDIT/$resolvedUid")
+        return JmTextParser.parseApiUserProfile(dataObj)
+    }
+
+    override suspend fun deleteComment(
+        commentId: String,
+        albumId: String?,
+    ): Boolean {
+        ensureInitialized()
+        val form = buildMap {
+            put("comment_id", commentId)
+            if (!albumId.isNullOrBlank()) {
+                put("aid", JmTextParser.parseToJmId(albumId))
+            }
+        }
+        requestApiAction(
+            path = API_COMMENT_DELETE,
+            formBody = form,
+        )
+        return true
+    }
+
+    override suspend fun getFavoriteTags(): List<String> {
+        ensureInitialized()
+        val (_, elem) = requestApiElement(path = API_TAGS_FAVORITE)
+        return JmTextParser.parseApiFavoriteTags(elem)
+    }
+
+    override suspend fun updateFavoriteTags(
+        tags: List<String>,
+        remove: Boolean,
+    ): Boolean {
+        val normalized = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        require(normalized.isNotEmpty()) { "tags 不能为空" }
+        ensureInitialized()
+        requestApiAction(
+            path = API_TAGS_FAVORITE_UPDATE,
+            formBody = mapOf(
+                "type" to if (remove) "remove" else "add",
+                "tags" to normalized.joinToString(","),
+            ),
+        )
+        return true
+    }
+
+    override suspend fun getNovelDetail(novelId: String): JmNovelDetail {
+        ensureInitialized()
+        val nid = JmTextParser.parseToJmId(novelId)
+        val (_, dataObj) = requestApiObject(
+            path = API_NOVEL,
+            queryParams = langParams(mapOf("nid" to nid)),
+        )
+        return JmTextParser.parseApiNovelDetail(dataObj)
+    }
+
+    override suspend fun getNovelChapter(
+        ncid: String,
+        lang: String?,
+    ): JmNovelChapterContent {
+        ensureInitialized()
+        val effectiveLang = (lang?.takeIf { it.isNotBlank() } ?: config.language).lowercase()
+        val (_, dataObj) = requestApiObject(
+            path = API_NOVEL_CHAPTERS,
+            queryParams = mapOf(
+                "ncid" to ncid,
+                "lang" to effectiveLang,
+            ),
+        )
+        return JmTextParser.parseApiNovelChapter(ncid, dataObj)
     }
 
     override suspend fun login(username: String, password: String): JmLoginResult {
@@ -640,27 +797,31 @@ class JmApiClient(
         dailyId: String?,
         userId: String?,
         oldStep: Int,
+        date: String?,
     ): JmDailyCheckinResult {
         ensureInitialized()
         val resolvedUid = userId ?: currentUserId
             ?: throw JmException("签到需要传入 userId 参数，或者先调用 login 方法")
         val resolvedDailyId = dailyId ?: getDaily(resolvedUid).dailyId
             ?: throw JmResponseException("签到失败：签到信息缺少 daily_id")
+        val form = buildMap {
+            put("user_id", resolvedUid)
+            put("daily_id", resolvedDailyId)
+            if (!date.isNullOrBlank()) put("date", date)
+        }
 
         val (resp, dataObj) = requestApiObject(
             path = API_DAILY_CHK,
             method = JmHttpRequest.Method.POST,
-            formBody = mapOf(
-                "user_id" to resolvedUid,
-                "daily_id" to resolvedDailyId,
-            ),
+            formBody = form,
+            retryTimesOverride = 0,
         )
         val msg = (dataObj["msg"] as? JsonPrimitive)?.contentOrNull.orEmpty()
         val statusStr = (dataObj["status"] as? JsonPrimitive)?.contentOrNull
         val checkinStatus = when {
             JmConstants.DAILY_ALREADY_CHECKED_IN_KEYWORDS.any { it in msg } ->
                 JmCheckinStatus.ALREADY_CHECKED_IN
-            "Jcoin" in msg || "EXP" in msg || statusStr == "ok" || "成功" in msg ->
+            statusStr == "ok" || JmConstants.API_DAILY_SUCCESS_KEYWORDS.any { it in msg } ->
                 JmCheckinStatus.SUCCESS
             else ->
                 throw JmResponseException("签到失败：$msg", resp.statusCode, resp.url)
@@ -804,6 +965,7 @@ class JmApiClient(
         formBody: Map<String, String> = emptyMap(),
         cookiesOverride: Map<String, String>? = null,
         retryTimesOverride: Int? = null,
+        allowEmptyData: Boolean = false,
     ): Pair<JmHttpResponse, JsonElement> {
         val executeOnce: suspend () -> Pair<JmHttpResponse, JsonElement> = {
             val (ts, headers) = buildHeadersAndTs(path)
@@ -817,7 +979,7 @@ class JmApiClient(
                 ts = ts,
                 retryTimesOverride = retryTimesOverride,
             )
-            val decodedElem = decodeAndValidateApiResponse(resp, ts)
+            val decodedElem = decodeAndValidateApiResponse(resp, ts, allowEmptyData)
             resp to decodedElem
         }
         return if (path == API_LOGIN || path == API_SETTING) {
@@ -825,6 +987,32 @@ class JmApiClient(
         } else {
             withSingleReauth(executeOnce)
         }
+    }
+
+    private suspend fun requestApiAction(
+        path: String,
+        formBody: Map<String, String> = emptyMap(),
+    ): JsonElement {
+        val (resp, elem) = requestApiElement(
+            path = path,
+            method = JmHttpRequest.Method.POST,
+            formBody = formBody,
+            retryTimesOverride = 0,
+            allowEmptyData = true,
+        )
+        if (elem is JsonObject && elem.isNotEmpty()) {
+            val status = (elem["status"] as? JsonPrimitive)?.contentOrNull
+            val code = (elem["code"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+            val error = (elem["error"] as? JsonPrimitive)?.contentOrNull
+            if (!error.isNullOrBlank() ||
+                (status != null && status.lowercase() !in setOf("ok", "success", "1")) ||
+                (code != null && code != 200)
+            ) {
+                val msg = (elem["msg"] as? JsonPrimitive)?.contentOrNull ?: error ?: elem.toString()
+                throw JmResponseException(msg, resp.statusCode, resp.url)
+            }
+        }
+        return elem
     }
 
     private suspend fun requestApiObject(
@@ -855,19 +1043,48 @@ class JmApiClient(
     private fun langParams(extra: Map<String, String> = emptyMap()): Map<String, String> =
         if (config.language.isBlank()) extra else extra + ("lang" to config.language)
 
-    private fun decodeAndValidateApiResponse(resp: JmHttpResponse, ts: String): JsonElement {
+    private fun decodeAndValidateApiResponse(
+        resp: JmHttpResponse,
+        ts: String,
+        allowEmptyData: Boolean = false,
+    ): JsonElement {
         val outer = JmTextParser.tryParseJsonObject(resp.bodyText)
         val outerCode = (outer["code"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
-        val encoded = (outer["data"] as? JsonPrimitive)?.contentOrNull
+        val dataElem = outer["data"]
+        val encoded = (dataElem as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        val errorMsg = (outer["errorMsg"] as? JsonPrimitive)?.contentOrNull.orEmpty()
 
-        if ((resp.statusCode == 401 || outerCode == 401) && !encoded.isNullOrEmpty()) {
-            val decodedAuth = runCatching {
-                JmTextParser.json.parseToJsonElement(JmCrypto.decodeRespData(encoded, ts)) as? JsonObject
-            }.getOrNull()
-            if (decodedAuth != null && (decodedAuth["type"] as? JsonPrimitive)?.contentOrNull == "auth_fail") {
-                val errMsg = (outer["errorMsg"] as? JsonPrimitive)?.contentOrNull ?: "未登录或登录状态已失效"
+        // Plain 401 auth failure without encrypted payload (e.g. data: [] & errorMsg: "Authentication fail.")
+        if (errorMsg == "Authentication fail." && dataElem is kotlinx.serialization.json.JsonArray && dataElem.isEmpty()) {
+            throw JmAuthExpiredException(
+                message = "未登录或登录状态已失效: $errorMsg",
+                httpCode = resp.statusCode,
+                url = resp.url,
+            )
+        }
+
+        // Check encrypted payload for auth_fail / auth keywords even before outer status checks
+        val decodedElem = if (!encoded.isNullOrEmpty()) {
+            val plain = runCatching { JmCrypto.decodeRespData(encoded, ts) }.getOrNull()
+            if (plain != null) {
+                runCatching { JmTextParser.json.parseToJsonElement(plain) }.getOrNull()
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        if (decodedElem is JsonObject) {
+            val typeStr = (decodedElem["type"] as? JsonPrimitive)?.contentOrNull
+            val statusStr = (decodedElem["status"] as? JsonPrimitive)?.contentOrNull
+            val msgStr = (decodedElem["msg"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            if (typeStr == "auth_fail" ||
+                (statusStr.equals("fail", ignoreCase = true) &&
+                    JmConstants.API_AUTH_REQUIRED_KEYWORDS.any { it in msgStr })
+            ) {
+                val detail = msgStr.ifEmpty { errorMsg }.ifEmpty { "未登录或登录状态已失效" }
                 throw JmAuthExpiredException(
-                    message = "未登录或登录状态已失效: $errMsg",
+                    message = "未登录或登录状态已失效: $detail",
                     httpCode = resp.statusCode,
                     url = resp.url,
                 )
@@ -883,12 +1100,23 @@ class JmApiClient(
             )
         }
 
+        // Non-string primitives (e.g. boolean from /album_sertracking) or empty data when allowed
+        if (dataElem is JsonPrimitive && !dataElem.isString) {
+            return dataElem
+        }
         if (encoded.isNullOrEmpty()) {
+            if (allowEmptyData) {
+                return JsonObject(emptyMap())
+            }
             throw JmResponseException(
                 message = "响应数据为空: ${JmTextParser.limitText(resp.bodyText, 200)}",
                 httpCode = resp.statusCode,
                 url = resp.url,
             )
+        }
+
+        if (decodedElem != null) {
+            return decodedElem
         }
 
         val plainJson = JmCrypto.decodeRespData(encoded, ts)
@@ -969,5 +1197,15 @@ class JmApiClient(
         const val API_SERIALIZATION = "/serialization"
         const val API_HOT_TAGS = "/hot_tags"
         const val API_LIKE = "/like"
+        const val API_WEEK = "/week"
+        const val API_WEEK_FILTER = "/week/filter"
+        const val API_ALBUM_TRACKING = "/album_tracking"
+        const val API_ALBUM_SERTRACKING = "/album_sertracking"
+        const val API_USEREDIT = "/useredit"
+        const val API_COMMENT_DELETE = "/comment_delete"
+        const val API_TAGS_FAVORITE = "/tags_favorite"
+        const val API_TAGS_FAVORITE_UPDATE = "/tags_favorite_update"
+        const val API_NOVEL = "/novel"
+        const val API_NOVEL_CHAPTERS = "/novelchapters"
     }
 }

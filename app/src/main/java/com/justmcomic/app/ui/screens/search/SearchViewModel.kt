@@ -31,6 +31,8 @@ data class SearchFilterState(
     val timeRange: JmTimeRange = JmTimeRange.ALL,
     val category: JmCategory = JmCategory.ALL,
     val subCategory: String? = null,
+    val year: Int? = null,
+    val month: Int? = null,
 )
 
 class SearchViewModel(
@@ -89,6 +91,8 @@ class SearchViewModel(
             time = f.timeRange,
             category = f.category,
             subCategory = f.subCategory,
+            year = f.year,
+            month = f.month,
         )
         if (page == 1 && res.isSingleAlbum && res.singleAlbum != null) {
             _directAlbumEvent.tryEmit(res.singleAlbum.albumId)
@@ -154,7 +158,18 @@ class SearchViewModel(
             category = category ?: cur.category,
             subCategory = subCategory,
         )
-        if (next != cur) {
+        applyFilter(next)
+    }
+
+    fun updateDateFilter(year: Int?, month: Int?) {
+        val cur = _filter.value
+        val resolvedMonth = if (year == null) null else month
+        val next = cur.copy(year = year, month = resolvedMonth)
+        applyFilter(next)
+    }
+
+    private fun applyFilter(next: SearchFilterState) {
+        if (next != _filter.value) {
             _filter.value = next
             if (_hasSubmitted.value && _submittedQuery.value.isNotBlank()) {
                 resultsController.resetAndLoad()

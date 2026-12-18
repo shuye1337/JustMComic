@@ -93,6 +93,7 @@ fun BookshelfScreen(
     var currentTab by remember { mutableStateOf(BookshelfTab.FAVORITES) }
     val session by viewModel.session.collectAsStateWithLifecycle()
     val favoritesState by viewModel.favoritesController.state.collectAsStateWithLifecycle()
+    val trackingState by viewModel.trackingController.state.collectAsStateWithLifecycle()
     val folders by viewModel.folders.collectAsStateWithLifecycle()
     val selectedFolderId by viewModel.selectedFolderId.collectAsStateWithLifecycle()
     val favoriteOrder by viewModel.favoriteOrder.collectAsStateWithLifecycle()
@@ -110,6 +111,10 @@ fun BookshelfScreen(
 
     LaunchedEffect(Unit) {
         viewModel.toastEvent.collect { snackbarHostState.showSnackbar(it) }
+    }
+
+    LaunchedEffect(currentTab, session) {
+        viewModel.onTabSelected(currentTab)
     }
 
     Scaffold(
@@ -249,6 +254,65 @@ fun BookshelfScreen(
                                                 onRetry = { viewModel.favoritesController.loadMore() },
                                             )
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                BookshelfTab.TRACKING -> {
+                    if (session == null || session!!.isExpired) {
+                        ExpressiveEmptyView(
+                            title = if (session?.isExpired == true) "登录状态已过期" else "尚未登录账号",
+                            subtitle = "登录后可查看正在追更的连载漫画列表",
+                            icon = Icons.Rounded.Lock,
+                            actionLabel = "立即登录",
+                            onActionClick = onOpenLogin,
+                        )
+                    } else {
+                        when {
+                            trackingState.isInitialLoading -> ExpressiveLoadingView()
+                            trackingState.initialError != null -> ExpressiveErrorView(
+                                error = trackingState.initialError!!,
+                                onRetry = { viewModel.trackingController.refresh() },
+                                onLoginClick = onOpenLogin,
+                                onNetworkSettingsClick = onOpenNetworkSettings,
+                            )
+                            trackingState.isEmpty -> ExpressiveEmptyView(
+                                title = "暂无追更记录",
+                                subtitle = "在本子详情页点击「追更」即可加入追更列表",
+                                actionLabel = "刷新",
+                                onActionClick = { viewModel.trackingController.refresh() },
+                            )
+                            else -> {
+                                val offlineIds = offlineAlbums.mapTo(HashSet()) { it.album.albumId }
+                                LazyVerticalGrid(
+                                    columns = GridCells.Fixed(3),
+                                    contentPadding = PaddingValues(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxSize(),
+                                ) {
+                                    items(trackingState.items, key = { it.id }) { album ->
+                                        ComicGridCard(
+                                            album = album,
+                                            isOfflineDownloaded = album.id in offlineIds,
+                                            onClick = { onOpenAlbum(album.id, album.name, album.author) },
+                                        )
+                                    }
+                                    item(span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
+                                        LaunchedEffect(trackingState.items.size, trackingState.hasMore) {
+                                            if (trackingState.hasMore && !trackingState.isLoadingMore) {
+                                                viewModel.trackingController.loadMore()
+                                            }
+                                        }
+                                        PaginationLoadFooter(
+                                            isLoadingMore = trackingState.isLoadingMore,
+                                            hasMore = trackingState.hasMore,
+                                            errorMessage = trackingState.loadMoreError,
+                                            onRetry = { viewModel.trackingController.loadMore() },
+                                        )
                                     }
                                 }
                             }

@@ -72,6 +72,7 @@ fun DiscoverScreen(
     onOpenSearch: (query: String, target: JmSearchTarget) -> Unit,
     onOpenPromoteList: (promoteId: String, title: String) -> Unit,
     onOpenAlbum: (albumId: String, previewTitle: String, previewAuthor: String) -> Unit,
+    onOpenNovel: (novelId: String, previewTitle: String, previewAuthor: String, previewCover: String) -> Unit,
     onOpenLogin: () -> Unit,
     onOpenNetworkSettings: () -> Unit,
     modifier: Modifier = Modifier,
@@ -166,6 +167,7 @@ fun DiscoverScreen(
                         downloadedIds = downloadedIds,
                         onRefresh = { viewModel.loadHome(showRefreshing = true) },
                         onAlbumClick = onOpenAlbum,
+                        onNovelClick = onOpenNovel,
                         onTagClick = { tag -> onOpenSearch(tag, JmSearchTarget.TAG) },
                         onSectionMoreClick = { section ->
                             when (section.type.lowercase()) {
@@ -184,6 +186,22 @@ fun DiscoverScreen(
                                 }
                             }
                         },
+                        onLoginClick = onOpenLogin,
+                        onNetworkSettingsClick = onOpenNetworkSettings,
+                    )
+                }
+                DiscoverSubTab.WEEK -> {
+                    val weekFilter by viewModel.weekFilter.collectAsStateWithLifecycle()
+                    val state by viewModel.weekController.state.collectAsStateWithLifecycle()
+                    WeekTab(
+                        filter = weekFilter,
+                        state = state,
+                        downloadedIds = downloadedIds,
+                        onFilterChange = { catId, type -> viewModel.updateWeekFilter(catId, type) },
+                        onRetryMeta = { viewModel.ensureWeekLoaded() },
+                        onAlbumClick = onOpenAlbum,
+                        onLoadMore = { viewModel.weekController.loadMore() },
+                        onRefresh = { viewModel.weekController.refresh() },
                         onLoginClick = onOpenLogin,
                         onNetworkSettingsClick = onOpenNetworkSettings,
                     )
@@ -260,6 +278,7 @@ private fun HomePromoteTab(
     downloadedIds: Set<String>,
     onRefresh: () -> Unit,
     onAlbumClick: (albumId: String, previewTitle: String, previewAuthor: String) -> Unit,
+    onNovelClick: (novelId: String, previewTitle: String, previewAuthor: String, previewCover: String) -> Unit,
     onTagClick: (String) -> Unit,
     onSectionMoreClick: (JmPromoteSection) -> Unit,
     onLoginClick: () -> Unit,
@@ -270,6 +289,9 @@ private fun HomePromoteTab(
         onRefresh = onRefresh,
         modifier = Modifier.fillMaxSize(),
     ) {
+        val visibleSections = state.homePage?.sections
+            ?.filterNot { it.type.equals("library", ignoreCase = true) }
+            .orEmpty()
         when {
             state.isLoading -> ExpressiveLoadingView()
             state.error != null -> ExpressiveErrorView(
@@ -278,7 +300,7 @@ private fun HomePromoteTab(
                 onLoginClick = onLoginClick,
                 onNetworkSettingsClick = onNetworkSettingsClick,
             )
-            state.homePage == null || state.homePage.sections.isEmpty() -> {
+            state.homePage == null || visibleSections.isEmpty() -> {
                 ExpressiveEmptyView(
                     title = "首页暂无推荐数据",
                     subtitle = "可以刷新试试，或在设置中切换可用线路",
@@ -287,10 +309,11 @@ private fun HomePromoteTab(
                 )
             }
             else -> {
-                val sections = state.homePage.sections
-                val heroSection = sections.firstOrNull { it.items.isNotEmpty() }
+                val heroSection = visibleSections.firstOrNull {
+                    it.items.isNotEmpty() && !it.type.equals("novels", ignoreCase = true)
+                } ?: visibleSections.firstOrNull { it.items.isNotEmpty() }
                 val remainingSections = if (heroSection != null) {
-                    sections.filterNot { it === heroSection }
+                    visibleSections.filterNot { it === heroSection }
                 } else {
                     emptyList()
                 }
@@ -366,25 +389,34 @@ private fun HomePromoteTab(
 
                     remainingSections.forEachIndexed { idx, section ->
                         if (section.items.isNotEmpty()) {
+                            val isNovelSection = section.type.equals("novels", ignoreCase = true)
                             item(key = "sec_${section.id}_${section.title}_$idx") {
                                 Column {
                                     SectionHeaderRow(
                                         title = section.title,
-                                        onMoreClick = if (section.id.isNotBlank() || section.moreHref != null) {
+                                        onMoreClick = if (!isNovelSection && (section.id.isNotBlank() || section.moreHref != null)) {
                                             { onSectionMoreClick(section) }
                                         } else null,
                                     )
-                                    // Alternate mixed layout: horizontal carousel vs 3-column grid block
-                                    if (idx % 3 == 1 && section.items.size >= 6) {
+                                    val imageMap = section.items.associateBy { it.id }
+                                    val itemClick: (String, String, String) -> Unit = { id, title, author ->
+                                        if (isNovelSection) {
+                                            onNovelClick(id, title, author, imageMap[id]?.image.orEmpty())
+                                        } else {
+                                            onAlbumClick(id, title, author)
+                                        }
+                                    }
+                                    if (!isNovelSection && idx % 3 == 1 && section.items.size >= 6) {
                                         MixedThreeColGridBlock(
                                             items = section.items.take(6),
                                             downloadedIds = downloadedIds,
-                                            onAlbumClick = onAlbumClick,
+                                            onAlbumClick = itemClick,
                                         )
                                     } else {
                                         ComicHorizontalSectionRow(
                                             items = section.items,
-                                            onAlbumClick = onAlbumClick,
+                                            onAlbumClick = itemClick,
+                                            useItemImage = isNovelSection,
                                         )
                                     }
                                 }
@@ -518,12 +550,13 @@ private fun CategoryTab(
             }
         }
 
-        if (!isApiMode && filter.category != JmCategory.ALL) {
+        val subOptions = JmDisplayLabels.subCategoriesFor(filter.category, isApiMode)
+        if (subOptions.size > 1) {
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(JmDisplayLabels.allSubCategories) { sub ->
+                items(subOptions) { sub ->
                     FilterChip(
                         selected = filter.subCategory == sub,
                         onClick = { onFilterChange(null, sub, null, null) },
@@ -622,5 +655,86 @@ private fun SerializationTab(
             onNetworkSettingsClick = onNetworkSettingsClick,
             modifier = Modifier.weight(1f),
         )
+    }
+}
+
+@Composable
+private fun WeekTab(
+    filter: WeekFilterState,
+    state: com.justmcomic.app.ui.common.PagedUiState<JmAlbumSummary>,
+    downloadedIds: Set<String>,
+    onFilterChange: (categoryId: String?, weekType: String?) -> Unit,
+    onRetryMeta: () -> Unit,
+    onAlbumClick: (albumId: String, previewTitle: String, previewAuthor: String) -> Unit,
+    onLoadMore: () -> Unit,
+    onRefresh: () -> Unit,
+    onLoginClick: () -> Unit,
+    onNetworkSettingsClick: () -> Unit,
+) {
+    when {
+        filter.isLoadingMeta && filter.info == null -> ExpressiveLoadingView()
+        filter.metaError != null && filter.info == null -> ExpressiveErrorView(
+            error = filter.metaError,
+            onRetry = onRetryMeta,
+            onLoginClick = onLoginClick,
+            onNetworkSettingsClick = onNetworkSettingsClick,
+        )
+        else -> {
+            Column(modifier = Modifier.fillMaxSize()) {
+                val info = filter.info
+                if (info != null && info.categories.isNotEmpty()) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(info.categories, key = { it.id }) { issue ->
+                            val label = if (issue.time.isNotBlank()) {
+                                "${issue.title} · ${issue.time}"
+                            } else {
+                                issue.title
+                            }
+                            FilterChip(
+                                selected = filter.selectedCategoryId == issue.id,
+                                onClick = { onFilterChange(issue.id, null) },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                }
+
+                val types = info?.types.orEmpty()
+                if (types.size > 1) {
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                    ) {
+                        types.forEachIndexed { idx, option ->
+                            SegmentedButton(
+                                selected = filter.selectedType == option.id,
+                                onClick = { onFilterChange(null, option.id) },
+                                shape = SegmentedButtonDefaults.itemShape(
+                                    index = idx,
+                                    count = types.size,
+                                ),
+                            ) {
+                                Text(option.title)
+                            }
+                        }
+                    }
+                }
+
+                PagedComicGrid(
+                    state = state,
+                    downloadedAlbumIds = downloadedIds,
+                    onAlbumClick = onAlbumClick,
+                    onLoadMore = onLoadMore,
+                    onRefresh = onRefresh,
+                    onLoginClick = onLoginClick,
+                    onNetworkSettingsClick = onNetworkSettingsClick,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
     }
 }

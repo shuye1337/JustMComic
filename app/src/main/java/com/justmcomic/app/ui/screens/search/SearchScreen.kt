@@ -213,6 +213,39 @@ fun SearchScreen(
                     )
                 }
             }
+
+            val currentYear = remember { java.util.Calendar.getInstance().get(java.util.Calendar.YEAR) }
+            val years: List<Int?> = remember(currentYear) {
+                listOf(null) + (currentYear downTo 2018).toList()
+            }
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(years) { year ->
+                    FilterChip(
+                        selected = filter.year == year,
+                        onClick = { viewModel.updateDateFilter(year, filter.month) },
+                        label = { Text(year?.let { "${it}年" } ?: "全部年份") },
+                    )
+                }
+            }
+
+            if (filter.year != null) {
+                val months: List<Int?> = remember { listOf(null) + (1..12).toList() }
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(months) { month ->
+                        FilterChip(
+                            selected = filter.month == month,
+                            onClick = { viewModel.updateDateFilter(filter.year, month) },
+                            label = { Text(month?.let { "${it}月" } ?: "全年") },
+                        )
+                    }
+                }
+            }
         }
 
         if (!hasSubmitted) {

@@ -352,4 +352,267 @@ class JmTextParserTest {
         assertEquals("評價成功 !", likeResult.message)
         assertNull(likeResult.likes)
     }
+
+    @Test
+    fun `parseApiWeekInfo and parseApiWeekPage filter invalid types and parse albums`() {
+        val infoJson = JmTextParser.tryParseJsonObject(
+            """
+            {
+              "categories": [
+                {"id": "270", "title": "第270期", "time": "2026-12-12"},
+                {"id": "269", "title": "第269期", "time": "2026-12-05"}
+              ],
+              "type": [
+                {"id": "manga", "title": "日漫"},
+                {"id": "hanman", "title": ""},
+                {"id": "another", "title": "其他"}
+              ]
+            }
+            """.trimIndent()
+        )
+        val info = JmTextParser.parseApiWeekInfo(infoJson)
+        assertEquals(2, info.categories.size)
+        assertEquals("270", info.categories[0].id)
+        assertEquals("第270期", info.categories[0].title)
+        assertEquals("2026-12-12", info.categories[0].time)
+        assertEquals(listOf("manga", "another"), info.types.map { it.id })
+
+        val pageJson = JmTextParser.tryParseJsonObject(
+            """
+            {
+              "total": 42,
+              "list": [
+                {"id": "600001", "name": "每週精選1", "author": "Author1", "image": ""}
+              ]
+            }
+            """.trimIndent()
+        )
+        val page = JmTextParser.parseApiWeekPage(pageJson, page = 1)
+        assertEquals(42, page.total)
+        assertEquals(1, page.items.size)
+        assertEquals("600001", page.items[0].id)
+    }
+
+    @Test
+    fun `parseHtmlWeekInfo and parseHtmlWeekPage extract weekly options and cards`() {
+        val html = """
+            <ul>
+              <li class="week-time-item active">
+                <a href="/week/270?type=manga">
+                  <p class="week-title">第270期</p>
+                  <p class="week-time">2026-12-12</p>
+                </a>
+              </li>
+              <li class="week-time-item">
+                <a href="/week/269?type=manga">
+                  <p class="week-title">第269期</p>
+                  <p class="week-time">2026-12-05</p>
+                </a>
+              </li>
+            </ul>
+            <ul class="nav-pills">
+              <li class="active"><a href="/week/270?type=manga">日漫</a></li>
+              <li><a href="/week/270?type=another">其他</a></li>
+            </ul>
+            <div class="video-text-block">
+              <div class="thumb-overlay">
+                <a href="/album/600002/weekly">
+                  <img data-src="https://cdn.test/600002.jpg" />
+                </a>
+              </div>
+              <span class="video-title">每週精選2</span>
+              <div class="title-truncate"><a href="/search/photos?search_query=Author2">Author2</a></div>
+            </div>
+        """.trimIndent()
+
+        val info = JmTextParser.parseHtmlWeekInfo(html)
+        assertEquals(2, info.categories.size)
+        assertEquals("270", info.categories[0].id)
+        assertEquals("第270期", info.categories[0].title)
+        assertEquals(listOf("manga", "another"), info.types.map { it.id })
+
+        val page = JmTextParser.parseHtmlWeekPage(html)
+        assertEquals(1, page.items.size)
+        assertEquals("600002", page.items[0].id)
+        assertEquals("每週精選2", page.items[0].name)
+        assertEquals("Author2", page.items[0].author)
+    }
+
+    @Test
+    fun `parseApiTrackingPage and parseHtmlTrackingPage extract tracking lists and total`() {
+        val apiJson = JmTextParser.tryParseJsonObject(
+            """
+            {
+              "totalCnt": "25",
+              "item": [
+                {"id": "511111", "name": "追更本子", "author": "Tracker", "update_at": "2026-12-10"}
+              ]
+            }
+            """.trimIndent()
+        )
+        val apiPage = JmTextParser.parseApiTrackingPage(apiJson, page = 1)
+        assertEquals(25, apiPage.total)
+        assertEquals(1, apiPage.items.size)
+        assertEquals("511111", apiPage.items[0].id)
+
+        val html = """
+            <div>總數 : 25</div>
+            <form id="watch_form">
+              <div class="row">
+                <a href="/album/522222/tracked"><img data-src="https://cdn.test/522222.jpg" /></a>
+                <span class="video-title">HTML追更</span>
+                <div class="title-truncate"><a href="/search/photos?search_query=WAuthor">WAuthor</a></div>
+              </div>
+            </form>
+        """.trimIndent()
+        val htmlPage = JmTextParser.parseHtmlTrackingPage(html, page = 1)
+        assertEquals(25, htmlPage.total)
+        assertEquals(1, htmlPage.items.size)
+        assertEquals("522222", htmlPage.items[0].id)
+    }
+
+    @Test
+    fun `parseApiUserProfile, parseHtmlUserProfile, and parseApiFavoriteTags exclude secrets`() {
+        val profileJson = JmTextParser.tryParseJsonObject(
+            """
+            {
+              "uid": "9001",
+              "username": "alice",
+              "email": "a@test.com",
+              "level": "7",
+              "exp": "1234",
+              "password": "secret",
+              "password_confirm": "secret",
+              "avatar": "https://cdn.test/avatar.png"
+            }
+            """.trimIndent()
+        )
+        val apiProfile = JmTextParser.parseApiUserProfile(profileJson)
+        assertEquals("9001", apiProfile.userId)
+        assertEquals("alice", apiProfile.username)
+        assertEquals("7", apiProfile.level)
+        assertFalse(apiProfile.fields.containsKey("password"))
+        assertFalse(apiProfile.fields.containsKey("password_confirm"))
+
+        val profileHtml = """
+            <div class="header-username">bob</div>
+            <img class="header-personal-avatar" src="https://cdn.test/bob.png" />
+            <div class="user-current-title">Lv.5</div>
+            <div class="header-profile-exp">500 / 1000</div>
+            <div class="header-profile-row"><label>加入時間</label><span>2024-01-01</span></div>
+            <div class="header-profile-row"><label>password</label><span>hidden</span></div>
+        """.trimIndent()
+        val htmlProfile = JmTextParser.parseHtmlUserProfile(profileHtml)
+        assertEquals("bob", htmlProfile.username)
+        assertEquals("Lv.5", htmlProfile.level)
+        assertEquals("500 / 1000", htmlProfile.exp)
+        assertEquals("2024-01-01", htmlProfile.fields["加入時間"])
+        assertFalse(htmlProfile.fields.containsKey("password"))
+
+        val tagsJson = JmTextParser.tryParseJsonArray("""["全彩", {"tag": "中文"}, {"name": "純愛"}]""")
+        assertEquals(listOf("全彩", "中文", "純愛"), JmTextParser.parseApiFavoriteTags(tagsJson))
+    }
+
+    @Test
+    fun `parseHtmlSearchPage parses search-pagination-total and parseHtmlAlbum parses related_comics`() {
+        val searchHtml = """
+            <div class="well well-sm">
+              <span class="search-pagination-total">共 1,234 部</span>
+            </div>
+            <div class="row"></div>
+        """.trimIndent()
+        val searchPage = JmTextParser.parseHtmlSearchPage(searchHtml)
+        assertEquals(1234, searchPage.total)
+
+        val related = JmTextParser.parseHtmlRelatedComics(
+            """
+            <div id="related_comics">
+              <div class="thumb-overlay">
+                <a href="/album/700002/rel"><img data-src="https://cdn.test/700002.jpg" /></a>
+              </div>
+              <span class="video-title">關聯本子</span>
+            </div>
+            """.trimIndent()
+        )
+        assertEquals(1, related.size)
+        assertEquals("700002", related[0].id)
+        assertEquals("關聯本子", related[0].name)
+    }
+
+    @Test
+    fun `parseApiNovelDetail, parseApiNovelChapter, and promote novels preserve image paths`() {
+        val promoteJson = JmTextParser.tryParseJsonArray(
+            """
+            [
+              {
+                "id": "50",
+                "title": "禁漫小說",
+                "type": "novels",
+                "slug": "",
+                "content": [
+                  {"id": "8801", "name": "異世界小說", "author": "NovelWriter", "image": "/media/novels/8801.jpg"}
+                ]
+              }
+            ]
+            """.trimIndent()
+        )
+        val sections = JmTextParser.parseApiPromoteSections(promoteJson)
+        assertEquals(1, sections.size)
+        assertEquals("novels", sections[0].type)
+        assertEquals("/media/novels/8801.jpg", sections[0].items[0].image)
+
+        val novelJson = JmTextParser.tryParseJsonObject(
+            """
+            {
+              "id": "8801",
+              "name": "異世界小說",
+              "author": "NovelWriter",
+              "images": "/media/novels/8801.jpg",
+              "description": "<p>第一段<br/>第二段</p>",
+              "serial_status": "Ongoing",
+              "total_views": "9900",
+              "likes": "321",
+              "addtime": "1700000000",
+              "tags": ["奇幻", "連載"],
+              "series": [
+                {"id": "1", "NCID": "nc_101", "title": "第一章", "sort": "1", "is_need_buy_nc": "0", "is_buy_ok": "1", "new": false},
+                {"id": "2", "NCID": "nc_102", "title": "第二章", "sort": "2", "is_need_buy_nc": "1", "is_buy_ok": "0", "new": true}
+              ],
+              "related_list": [
+                {"id": "8802", "name": "關聯小說", "author": "Other", "image": "/media/novels/8802.jpg"}
+              ]
+            }
+            """.trimIndent()
+        )
+        val novel = JmTextParser.parseApiNovelDetail(novelJson)
+        assertEquals("8801", novel.novelId)
+        assertEquals("異世界小說", novel.title)
+        assertEquals("NovelWriter", novel.author)
+        assertEquals("/media/novels/8801.jpg", novel.coverPath)
+        assertEquals("第一段\n第二段", novel.description)
+        assertTrue(novel.isOngoing)
+        assertEquals(9900L, novel.views)
+        assertEquals(321L, novel.likes)
+        assertEquals(listOf("奇幻", "連載"), novel.tags)
+        assertEquals(2, novel.chapters.size)
+        assertEquals("nc_101", novel.chapters[0].ncid)
+        assertFalse(novel.chapters[0].needBuy)
+        assertTrue(novel.chapters[1].needBuy)
+        assertTrue(novel.chapters[1].isNew)
+        assertEquals(1, novel.relatedList.size)
+        assertEquals("/media/novels/8802.jpg", novel.relatedList[0].image)
+
+        val chapterJson = JmTextParser.tryParseJsonObject(
+            """
+            {
+              "name": "第一章 啟程",
+              "content": "<p>勇者出發了。</p><p>天氣晴朗。</p>"
+            }
+            """.trimIndent()
+        )
+        val chapter = JmTextParser.parseApiNovelChapter("nc_101", chapterJson)
+        assertEquals("nc_101", chapter.ncid)
+        assertEquals("第一章 啟程", chapter.title)
+        assertEquals(listOf("勇者出發了。", "天氣晴朗。"), chapter.paragraphs)
+    }
 }

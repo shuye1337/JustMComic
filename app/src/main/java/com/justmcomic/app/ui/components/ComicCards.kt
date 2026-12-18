@@ -92,12 +92,20 @@ fun JmCoverImage(
     modifier: Modifier = Modifier,
     size: String = "_3x4",
     localCoverPath: String? = null,
+    directImagePath: String? = null,
     contentScale: ContentScale = ContentScale.Crop,
 ) {
     val context = LocalContext.current
     SubcomposeAsyncImage(
         model = ImageRequest.Builder(context)
-            .data(JmCoverRequest(albumId = albumId, size = size, localCoverPath = localCoverPath))
+            .data(
+                JmCoverRequest(
+                    albumId = albumId,
+                    size = size,
+                    localCoverPath = localCoverPath,
+                    directImagePath = directImagePath,
+                )
+            )
             .crossfade(true)
             .build(),
         contentDescription = contentDescription,
@@ -129,6 +137,7 @@ fun ComicGridCard(
     isOfflineDownloaded: Boolean = false,
     progressLabel: String? = null,
     localCoverPath: String? = null,
+    useItemImage: Boolean = false,
     onLongClick: (() -> Unit)? = null,
 ) {
     val shape = RoundedCornerShape(14.dp)
@@ -153,6 +162,7 @@ fun ComicGridCard(
                 albumId = album.id,
                 contentDescription = album.name,
                 localCoverPath = localCoverPath,
+                directImagePath = if (useItemImage) album.image.takeIf { it.isNotBlank() } else null,
                 modifier = Modifier.fillMaxSize(),
             )
 
@@ -277,6 +287,7 @@ fun ComicHorizontalCard(
     album: JmAlbumSummary,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    useItemImage: Boolean = false,
 ) {
     val shape = RoundedCornerShape(16.dp)
     Column(
@@ -295,6 +306,7 @@ fun ComicHorizontalCard(
             JmCoverImage(
                 albumId = album.id,
                 contentDescription = album.name,
+                directImagePath = if (useItemImage) album.image.takeIf { it.isNotBlank() } else null,
                 modifier = Modifier.fillMaxSize(),
             )
             val likes = album.likes?.takeIf { it.isNotBlank() }
@@ -453,6 +465,7 @@ fun ComicHorizontalSectionRow(
     items: List<JmAlbumSummary>,
     onAlbumClick: (albumId: String, previewTitle: String, previewAuthor: String) -> Unit,
     modifier: Modifier = Modifier,
+    useItemImage: Boolean = false,
 ) {
     LazyRow(
         modifier = modifier.fillMaxWidth(),
@@ -463,6 +476,7 @@ fun ComicHorizontalSectionRow(
             ComicHorizontalCard(
                 album = album,
                 onClick = { onAlbumClick(album.id, album.name, album.author) },
+                useItemImage = useItemImage,
             )
         }
     }

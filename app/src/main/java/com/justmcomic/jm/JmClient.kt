@@ -132,6 +132,8 @@ interface JmClient {
         time: JmTimeRange = JmTimeRange.ALL,
         category: JmCategory = JmCategory.ALL,
         subCategory: String? = null,
+        year: Int? = null,
+        month: Int? = null,
     ): JmSearchPage
 
     suspend fun searchSite(
@@ -141,7 +143,9 @@ interface JmClient {
         time: JmTimeRange = JmTimeRange.ALL,
         category: JmCategory = JmCategory.ALL,
         subCategory: String? = null,
-    ): JmSearchPage = search(searchQuery, page, JmSearchTarget.SITE, orderBy, time, category, subCategory)
+        year: Int? = null,
+        month: Int? = null,
+    ): JmSearchPage = search(searchQuery, page, JmSearchTarget.SITE, orderBy, time, category, subCategory, year, month)
 
     suspend fun searchWork(
         searchQuery: String,
@@ -150,7 +154,9 @@ interface JmClient {
         time: JmTimeRange = JmTimeRange.ALL,
         category: JmCategory = JmCategory.ALL,
         subCategory: String? = null,
-    ): JmSearchPage = search(searchQuery, page, JmSearchTarget.WORK, orderBy, time, category, subCategory)
+        year: Int? = null,
+        month: Int? = null,
+    ): JmSearchPage = search(searchQuery, page, JmSearchTarget.WORK, orderBy, time, category, subCategory, year, month)
 
     suspend fun searchAuthor(
         searchQuery: String,
@@ -159,7 +165,9 @@ interface JmClient {
         time: JmTimeRange = JmTimeRange.ALL,
         category: JmCategory = JmCategory.ALL,
         subCategory: String? = null,
-    ): JmSearchPage = search(searchQuery, page, JmSearchTarget.AUTHOR, orderBy, time, category, subCategory)
+        year: Int? = null,
+        month: Int? = null,
+    ): JmSearchPage = search(searchQuery, page, JmSearchTarget.AUTHOR, orderBy, time, category, subCategory, year, month)
 
     suspend fun searchTag(
         searchQuery: String,
@@ -168,7 +176,9 @@ interface JmClient {
         time: JmTimeRange = JmTimeRange.ALL,
         category: JmCategory = JmCategory.ALL,
         subCategory: String? = null,
-    ): JmSearchPage = search(searchQuery, page, JmSearchTarget.TAG, orderBy, time, category, subCategory)
+        year: Int? = null,
+        month: Int? = null,
+    ): JmSearchPage = search(searchQuery, page, JmSearchTarget.TAG, orderBy, time, category, subCategory, year, month)
 
     suspend fun searchActor(
         searchQuery: String,
@@ -177,7 +187,9 @@ interface JmClient {
         time: JmTimeRange = JmTimeRange.ALL,
         category: JmCategory = JmCategory.ALL,
         subCategory: String? = null,
-    ): JmSearchPage = search(searchQuery, page, JmSearchTarget.ACTOR, orderBy, time, category, subCategory)
+        year: Int? = null,
+        month: Int? = null,
+    ): JmSearchPage = search(searchQuery, page, JmSearchTarget.ACTOR, orderBy, time, category, subCategory, year, month)
 
     suspend fun categoriesFilter(
         page: Int = 1,
@@ -195,6 +207,49 @@ interface JmClient {
 
     suspend fun monthRanking(page: Int = 1, category: JmCategory = JmCategory.ALL): JmCategoryPage =
         categoriesFilter(page, JmTimeRange.MONTH, category, JmOrderBy.VIEW)
+
+    // ==================== Weekly Must-See / Tracking / Profile / Tags / Novels ====================
+
+    suspend fun getWeek(): JmWeekInfo
+
+    suspend fun weekFilter(
+        categoryId: String? = null,
+        weekType: String = JmWeekType.MANGA.value,
+        page: Int = 1,
+    ): JmWeekPage
+
+    suspend fun albumTracking(
+        page: Int = 1,
+        username: String = "",
+    ): JmTrackingPage
+
+    suspend fun isAlbumTracked(albumId: String): Boolean
+
+    suspend fun toggleAlbumTracking(albumId: String): Boolean
+
+    suspend fun getUserProfile(
+        userId: String? = null,
+        username: String = "",
+    ): JmUserProfile
+
+    suspend fun deleteComment(
+        commentId: String,
+        albumId: String? = null,
+    ): Boolean
+
+    suspend fun getFavoriteTags(): List<String>
+
+    suspend fun updateFavoriteTags(
+        tags: List<String>,
+        remove: Boolean = false,
+    ): Boolean
+
+    suspend fun getNovelDetail(novelId: String): JmNovelDetail
+
+    suspend fun getNovelChapter(
+        ncid: String,
+        lang: String? = null,
+    ): JmNovelChapterContent
 
     // ==================== Account / Favorites / Comments / Daily ====================
 
@@ -254,6 +309,7 @@ interface JmClient {
         dailyId: String? = null,
         userId: String? = null,
         oldStep: Int = 1,
+        date: String? = null,
     ): JmDailyCheckinResult
 
     // ==================== Pagination Flows ====================
@@ -266,10 +322,39 @@ interface JmClient {
         time: JmTimeRange = JmTimeRange.ALL,
         category: JmCategory = JmCategory.ALL,
         subCategory: String? = null,
+        year: Int? = null,
+        month: Int? = null,
     ): Flow<JmSearchPage> = flow {
         var page = startPage
         while (true) {
-            val result = search(searchQuery, page, target, orderBy, time, category, subCategory)
+            val result = search(searchQuery, page, target, orderBy, time, category, subCategory, year, month)
+            emit(result)
+            if (page >= result.pageCount || result.items.isEmpty()) break
+            page++
+        }
+    }
+
+    fun weekFilterFlow(
+        categoryId: String? = null,
+        weekType: String = JmWeekType.MANGA.value,
+        startPage: Int = 1,
+    ): Flow<JmWeekPage> = flow {
+        var page = startPage
+        while (true) {
+            val result = weekFilter(categoryId, weekType, page)
+            emit(result)
+            if (page >= result.pageCount || result.items.isEmpty()) break
+            page++
+        }
+    }
+
+    fun albumTrackingFlow(
+        startPage: Int = 1,
+        username: String = "",
+    ): Flow<JmTrackingPage> = flow {
+        var page = startPage
+        while (true) {
+            val result = albumTracking(page, username)
             emit(result)
             if (page >= result.pageCount || result.items.isEmpty()) break
             page++

@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ThumbUp
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.FilterChip
@@ -48,6 +49,8 @@ fun CommentThreadCard(
     comment: JmComment,
     onReplyClick: ((JmComment) -> Unit)? = null,
     onAlbumClick: ((String) -> Unit)? = null,
+    canDeleteComment: ((JmComment) -> Boolean)? = null,
+    onDeleteClick: ((JmComment) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Surface(
@@ -65,6 +68,8 @@ fun CommentThreadCard(
                 comment = comment,
                 onReplyClick = onReplyClick,
                 onAlbumClick = onAlbumClick,
+                canDelete = canDeleteComment?.invoke(comment) == true,
+                onDeleteClick = onDeleteClick,
             )
 
             if (comment.replies.isNotEmpty()) {
@@ -82,6 +87,8 @@ fun CommentThreadCard(
                                 comment = reply,
                                 onReplyClick = onReplyClick,
                                 onAlbumClick = null,
+                                canDelete = canDeleteComment?.invoke(reply) == true,
+                                onDeleteClick = onDeleteClick,
                                 isNested = true,
                             )
                         }
@@ -97,6 +104,8 @@ private fun CommentBodyBlock(
     comment: JmComment,
     onReplyClick: ((JmComment) -> Unit)?,
     onAlbumClick: ((String) -> Unit)?,
+    canDelete: Boolean = false,
+    onDeleteClick: ((JmComment) -> Unit)? = null,
     isNested: Boolean = false,
 ) {
     var spoilerRevealed by remember(comment.commentId) { mutableStateOf(false) }
@@ -221,6 +230,24 @@ private fun CommentBodyBlock(
                         text = comment.likes.toString(),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (canDelete && onDeleteClick != null) {
+                TextButton(
+                    onClick = { onDeleteClick(comment) },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "删除",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.error,
                     )
                 }
             }

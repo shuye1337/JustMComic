@@ -20,7 +20,8 @@ object JmDisplayLabels {
         JmCategory.ANOTHER -> "其他"
         JmCategory.HANMAN -> "韩漫"
         JmCategory.MEIMAN -> "美漫"
-        JmCategory.DOUJIN_COSPLAY -> "Cosplay"
+        JmCategory.ANOTHER_COSPLAY -> "Cosplay"
+        JmCategory.DOUJIN_COSPLAY -> "Cosplay(旧)"
         JmCategory.THREE_D -> "3D"
         JmCategory.ENGLISH_SITE -> "英文站"
     }
@@ -29,11 +30,18 @@ object JmDisplayLabels {
         null -> "全部子分类"
         JmSubCategory.CHINESE -> "汉化"
         JmSubCategory.JAPANESE -> "日文"
+        JmSubCategory.NO_MOSAIC -> "去码"
+        JmSubCategory.COLORING -> "上色"
         JmSubCategory.ANOTHER_OTHER -> "其他"
         JmSubCategory.ANOTHER_3D -> "3D"
         JmSubCategory.ANOTHER_COSPLAY -> "Cosplay"
         JmSubCategory.DOUJIN_CG -> "CG画集"
         JmSubCategory.SINGLE_YOUTH -> "青春"
+        JmSubCategory.MEIMAN_18SCAN -> "18scan"
+        JmSubCategory.MEIMAN_MANHWA -> "Manhwa"
+        JmSubCategory.MEIMAN_COMIC -> "Comic"
+        JmSubCategory.MEIMAN_IRODORI -> "Irodori"
+        JmSubCategory.MEIMAN_FAKKU -> "Fakku"
         else -> sub
     }
 
@@ -41,6 +49,8 @@ object JmDisplayLabels {
         null,
         JmSubCategory.CHINESE,
         JmSubCategory.JAPANESE,
+        JmSubCategory.NO_MOSAIC,
+        JmSubCategory.COLORING,
         JmSubCategory.DOUJIN_CG,
         JmSubCategory.SINGLE_YOUTH,
         JmSubCategory.ANOTHER_3D,
@@ -48,8 +58,62 @@ object JmDisplayLabels {
         JmSubCategory.ANOTHER_OTHER,
     )
 
+    fun subCategoriesFor(category: JmCategory, isApiMode: Boolean): List<String?> = when (category) {
+        JmCategory.DOUJIN -> listOf(
+            null,
+            JmSubCategory.CHINESE,
+            JmSubCategory.JAPANESE,
+            JmSubCategory.DOUJIN_CG,
+            JmSubCategory.NO_MOSAIC,
+            JmSubCategory.COLORING,
+        )
+        JmCategory.SINGLE -> listOf(
+            null,
+            JmSubCategory.CHINESE,
+            JmSubCategory.JAPANESE,
+            JmSubCategory.SINGLE_YOUTH,
+            JmSubCategory.NO_MOSAIC,
+            JmSubCategory.COLORING,
+        )
+        JmCategory.SHORT -> listOf(
+            null,
+            JmSubCategory.CHINESE,
+            JmSubCategory.JAPANESE,
+            JmSubCategory.NO_MOSAIC,
+            JmSubCategory.COLORING,
+        )
+        JmCategory.HANMAN -> listOf(null, JmSubCategory.CHINESE)
+        JmCategory.ANOTHER -> listOf(
+            null,
+            JmSubCategory.ANOTHER_OTHER,
+            JmSubCategory.ANOTHER_3D,
+            JmSubCategory.ANOTHER_COSPLAY,
+        )
+        JmCategory.MEIMAN -> if (isApiMode) {
+            listOf(
+                null,
+                JmSubCategory.MEIMAN_18SCAN,
+                JmSubCategory.MEIMAN_MANHWA,
+                JmSubCategory.MEIMAN_COMIC,
+                JmSubCategory.MEIMAN_OTHER,
+                JmSubCategory.MEIMAN_IRODORI,
+                JmSubCategory.MEIMAN_FAKKU,
+            )
+        } else {
+            listOf(
+                null,
+                JmSubCategory.MEIMAN_18SCAN,
+                JmSubCategory.MEIMAN_MANHWA,
+                JmSubCategory.MEIMAN_COMIC,
+                JmSubCategory.MEIMAN_OTHER,
+            )
+        }
+        else -> listOf(null)
+    }
+
     fun orderByLabel(orderBy: JmOrderBy): String = when (orderBy) {
         JmOrderBy.LATEST -> "最新上传"
+        JmOrderBy.OLD -> "最旧上传"
         JmOrderBy.VIEW -> "最多观看"
         JmOrderBy.PICTURE -> "最多图片"
         JmOrderBy.LIKE -> "最多喜欢"
@@ -58,9 +122,9 @@ object JmDisplayLabels {
     }
 
     fun availableOrders(isApiMode: Boolean): List<JmOrderBy> = if (isApiMode) {
-        listOf(JmOrderBy.LATEST, JmOrderBy.VIEW, JmOrderBy.PICTURE, JmOrderBy.LIKE)
+        listOf(JmOrderBy.LATEST, JmOrderBy.OLD, JmOrderBy.VIEW, JmOrderBy.PICTURE, JmOrderBy.LIKE)
     } else {
-        JmOrderBy.entries
+        listOf(JmOrderBy.LATEST, JmOrderBy.VIEW, JmOrderBy.PICTURE, JmOrderBy.LIKE, JmOrderBy.SCORE, JmOrderBy.COMMENT)
     }
 
     fun timeRangeLabel(time: JmTimeRange): String = when (time) {

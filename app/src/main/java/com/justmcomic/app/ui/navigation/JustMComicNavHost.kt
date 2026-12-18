@@ -49,6 +49,12 @@ import com.justmcomic.app.ui.screens.discover.DiscoverScreen
 import com.justmcomic.app.ui.screens.discover.DiscoverViewModel
 import com.justmcomic.app.ui.screens.forum.ForumScreen
 import com.justmcomic.app.ui.screens.forum.ForumViewModel
+import com.justmcomic.app.ui.screens.novel.NovelDetailScreen
+import com.justmcomic.app.ui.screens.novel.NovelDetailViewModel
+import com.justmcomic.app.ui.screens.novel.NovelReaderScreen
+import com.justmcomic.app.ui.screens.novel.NovelReaderViewModel
+import com.justmcomic.app.ui.screens.profile.FavoriteTagsScreen
+import com.justmcomic.app.ui.screens.profile.FavoriteTagsViewModel
 import com.justmcomic.app.ui.screens.profile.ProfileScreen
 import com.justmcomic.app.ui.screens.profile.ProfileViewModel
 import com.justmcomic.app.ui.screens.promote.PromoteListScreen
@@ -215,6 +221,9 @@ fun JustMComicNavHost(
                             onOpenAlbum = { albumId, title, author ->
                                 navController.navigate(AlbumDetailRoute(albumId, title, author))
                             },
+                            onOpenNovel = { novelId, title, author, cover ->
+                                navController.navigate(NovelDetailRoute(novelId, title, author, cover))
+                            },
                             onOpenLogin = { navController.navigate(LoginRoute) },
                             onOpenNetworkSettings = { navController.navigate(SettingsRoute) },
                         )
@@ -243,6 +252,7 @@ fun JustMComicNavHost(
                             onOpenLogin = { navController.navigate(LoginRoute) },
                             onOpenDailyCheckin = { navController.navigate(DailyCheckinRoute) },
                             onOpenForum = { navController.navigate(ForumRoute) },
+                            onOpenFavoriteTags = { navController.navigate(FavoriteTagsRoute) },
                             onOpenSettings = { navController.navigate(SettingsRoute) },
                         )
                     }
@@ -425,6 +435,77 @@ fun JustMComicNavHost(
                             onOpenOnlineDetail = { albumId ->
                                 navController.navigate(AlbumDetailRoute(albumId))
                             },
+                        )
+                    }
+
+                    composable<NovelDetailRoute> { entry ->
+                        val args = entry.toRoute<NovelDetailRoute>()
+                        val vm: NovelDetailViewModel = viewModel(
+                            factory = viewModelFactory {
+                                NovelDetailViewModel(
+                                    novelId = args.novelId,
+                                    previewTitle = args.previewTitle,
+                                    previewAuthor = args.previewAuthor,
+                                    previewCover = args.previewCover,
+                                    clientManager = container.jmClientManager,
+                                )
+                            },
+                        )
+                        NovelDetailScreen(
+                            viewModel = vm,
+                            onBack = { navController.popBackStack() },
+                            onOpenReader = { ncid, novelId, novelTitle, chapterTitle ->
+                                navController.navigate(NovelReaderRoute(ncid, novelId, novelTitle, chapterTitle))
+                            },
+                            onOpenRelatedNovel = { nid, title, author, cover ->
+                                navController.navigate(NovelDetailRoute(nid, title, author, cover))
+                            },
+                            onOpenSearch = { q, t ->
+                                navController.navigate(SearchRoute(q, t.name))
+                            },
+                            onOpenLogin = { navController.navigate(LoginRoute) },
+                            onOpenNetworkSettings = { navController.navigate(SettingsRoute) },
+                        )
+                    }
+
+                    composable<NovelReaderRoute> { entry ->
+                        val args = entry.toRoute<NovelReaderRoute>()
+                        val vm: NovelReaderViewModel = viewModel(
+                            factory = viewModelFactory {
+                                NovelReaderViewModel(
+                                    initialNcid = args.ncid,
+                                    novelId = args.novelId,
+                                    novelTitle = args.novelTitle,
+                                    chapterTitle = args.chapterTitle,
+                                    clientManager = container.jmClientManager,
+                                )
+                            },
+                        )
+                        NovelReaderScreen(
+                            viewModel = vm,
+                            onBack = { navController.popBackStack() },
+                            onOpenLogin = { navController.navigate(LoginRoute) },
+                            onOpenNetworkSettings = { navController.navigate(SettingsRoute) },
+                        )
+                    }
+
+                    composable<FavoriteTagsRoute> {
+                        val vm: FavoriteTagsViewModel = viewModel(
+                            factory = viewModelFactory {
+                                FavoriteTagsViewModel(
+                                    clientManager = container.jmClientManager,
+                                    authSessionRepository = container.authSessionRepository,
+                                )
+                            },
+                        )
+                        FavoriteTagsScreen(
+                            viewModel = vm,
+                            onBack = { navController.popBackStack() },
+                            onOpenSearch = { q, t ->
+                                navController.navigate(SearchRoute(q, t.name))
+                            },
+                            onOpenLogin = { navController.navigate(LoginRoute) },
+                            onOpenNetworkSettings = { navController.navigate(SettingsRoute) },
                         )
                     }
                 }

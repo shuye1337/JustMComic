@@ -455,3 +455,118 @@ data class JmLikeResult(
     val status: String = "",
     val likes: String? = null,
 )
+
+/**
+ * Single weekly issue metadata from `/week`.
+ */
+data class JmWeekCategory(
+    val id: String,
+    val title: String,
+    val time: String = "",
+)
+
+/**
+ * Weekly category tab option from `/week` (e.g. `manga`, `another`).
+ */
+data class JmWeekTypeOption(
+    val id: String,
+    val title: String,
+)
+
+/**
+ * Metadata returned by [JmClient.getWeek].
+ */
+data class JmWeekInfo(
+    val categories: List<JmWeekCategory>,
+    val types: List<JmWeekTypeOption>,
+)
+
+/**
+ * Weekly recommendation listing page from [JmClient.weekFilter].
+ */
+data class JmWeekPage(
+    val items: List<JmAlbumSummary>,
+    val total: Int,
+    val pageNumber: Int? = null,
+) {
+    val pageSize: Int get() = maxOf(JmConstants.PAGE_SIZE_WEEK, items.size)
+    val pageCount: Int get() = if (total <= 0) 0 else (total + pageSize - 1) / pageSize
+}
+
+/**
+ * Paginated album tracking list returned by [JmClient.albumTracking].
+ */
+data class JmTrackingPage(
+    val items: List<JmAlbumSummary>,
+    val total: Int,
+    val pageNumber: Int? = null,
+    val hasNextPage: Boolean? = null,
+) {
+    val pageSize: Int get() = maxOf(JmConstants.PAGE_SIZE_TRACKING, items.size)
+    val pageCount: Int
+        get() = when {
+            hasNextPage != null -> {
+                val p = pageNumber ?: 1
+                if (items.isEmpty() && !hasNextPage && p == 1) 0 else p + if (hasNextPage) 1 else 0
+            }
+            total <= 0 -> 0
+            else -> (total + pageSize - 1) / pageSize
+        }
+}
+
+/**
+ * User profile summary returned by [JmClient.getUserProfile].
+ */
+data class JmUserProfile(
+    val userId: String = "",
+    val username: String = "",
+    val avatar: String = "",
+    val level: String = "",
+    val exp: String = "",
+    val fields: Map<String, String> = emptyMap(),
+)
+
+/**
+ * Single chapter entry inside [JmNovelDetail.chapters].
+ */
+data class JmNovelChapter(
+    val id: String,
+    val ncid: String,
+    val title: String,
+    val sort: Int,
+    val needBuy: Boolean = false,
+    val isBuyOk: Boolean = false,
+    val isNew: Boolean = false,
+)
+
+/**
+ * Full light-novel metadata from `/novel?nid=...`.
+ */
+data class JmNovelDetail(
+    val novelId: String,
+    val title: String,
+    val author: String = "",
+    val coverPath: String = "",
+    val description: String = "",
+    val serialStatus: String = "",
+    val views: Long = 0L,
+    val likes: Long = 0L,
+    val addTime: String = "",
+    val updateTime: String = "",
+    val tags: List<String> = emptyList(),
+    val chapters: List<JmNovelChapter> = emptyList(),
+    val relatedList: List<JmRelatedAlbum> = emptyList(),
+) {
+    val isOngoing: Boolean
+        get() = serialStatus.equals("Ongoing", ignoreCase = true)
+}
+
+/**
+ * Novel chapter content from `/novelchapters?ncid=...&lang=...`.
+ */
+data class JmNovelChapterContent(
+    val ncid: String,
+    val title: String,
+    val rawContent: String,
+    val paragraphs: List<String>,
+)

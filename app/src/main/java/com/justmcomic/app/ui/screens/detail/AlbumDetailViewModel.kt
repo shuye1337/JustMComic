@@ -40,6 +40,8 @@ data class AlbumDetailUiState(
     val error: UiErrorInfo? = null,
     val isFavoriteBusy: Boolean = false,
     val isLikeBusy: Boolean = false,
+    val isTracked: Boolean? = null,
+    val isTrackingBusy: Boolean = false,
     val folders: List<JmFavoriteFolder> = emptyList(),
     val isLoadingFolders: Boolean = false,
 )
@@ -140,6 +142,7 @@ class AlbumDetailViewModel(
                     isOfflineFallback = false,
                     error = null,
                 )
+                refreshTrackingState()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -347,6 +350,82 @@ class AlbumDetailViewModel(
                     _requireLoginEvent.tryEmit(Unit)
                 } else {
                     _toastEvent.tryEmit(t.message ?: "评论发表失败")
+                }
+            }
+        }
+    }
+
+    private fun refreshTrackingState() {
+        val session = authSessionRepository.current
+        if (!clientManager.isApiMode || session == null || session.isExpired) return
+        viewModelScope.launch {
+            runCatching { clientManager.currentClient().isAlbumTracked(albumId) }
+                .onSuccess { tracked ->
+                    _state.value = _state.value.copy(isTracked = tracked)
+                }
+        }
+    }
+
+    fun toggleTracking() {
+        if (!clientManager.isApiMode) {
+            _toastEvent.tryEmit("追更操作仅移动端 API 模式支持")
+            return
+        }
+        val session = authSessionRepository.current
+        if (session == null || session.isExpired) {
+            _requireLoginEvent.tryEmit(Unit)
+            return
+        }
+        if (_state.value.isTrackingBusy) return
+        val currentTracked = _state.value.isTracked == true
+        _state.value = _state.value.copy(isTrackingBusy = true)
+        viewModelScope.launch {
+            try {
+                clientManager.currentClient().toggleAlbumTracking(albumId)
+                val nextTracked = !currentTracked
+                _state.value = _state.value.copy(
+                    isTracked = nextTracked,
+                    isTrackingBusy = false,
+                )
+                _toastEvent.tryEmit(if (nextTracked) "已加入追更" else "已取消追更")
+            } catch (t: Throwable) {
+                clientManager.handleAuthExceptionIfNeeded(t)
+                _state.value = _state.value.copy(isTrackingBusy = false)
+                if (t is JmAuthExpiredException) {
+                    _requireLoginEvent.tryEmit(Unit)
+                } else {
+                    _toastEvent.tryEmit(t.message ?: "追更操作失败")
+                }
+            }
+        }
+    }
+
+    fun canDeleteComment(comment: JmComment): Boolean {
+        if (!clientManager.isApiMode) return false
+        val session = authSessionRepository.current ?: return false
+        if (session.isExpired) return false
+        val uidMatch = !session.uid.isNullOrBlank() && comment.userId == session.uid
+        val nameMatch = session.username.isNotBlank() &&
+            (comment.username == session.username || comment.nickname == session.username)
+        return uidMatch || nameMatch
+    }
+
+    fun deleteComment(comment: JmComment) {
+        if (!canDeleteComment(comment)) return
+        viewModelScope.launch {
+            try {
+                clientManager.currentClient().deleteComment(
+                    commentId = comment.commentId,
+                    albumId = albumId,
+                )
+                _toastEvent.tryEmit("评论已删除")
+                commentsController.refresh()
+            } catch (t: Throwable) {
+                clientManager.handleAuthExceptionIfNeeded(t)
+                if (t is JmAuthExpiredException) {
+                    _requireLoginEvent.tryEmit(Unit)
+                } else {
+                    _toastEvent.tryEmit(t.message ?: "删除评论失败")
                 }
             }
         }

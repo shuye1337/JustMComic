@@ -53,6 +53,7 @@ import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
@@ -435,7 +436,16 @@ fun AlbumDetailScreen(
                                     Text(
                                         text = "章节目录 (${album.episodeList.size})",
                                         style = MaterialTheme.typography.titleMedium,
+                                        modifier = Modifier.weight(1f),
                                     )
+                                    if (viewModel.isApiMode && !state.isOfflineFallback) {
+                                        FilterChip(
+                                            selected = state.isTracked == true,
+                                            enabled = !state.isTrackingBusy,
+                                            onClick = { viewModel.toggleTracking() },
+                                            label = { Text(if (state.isTracked == true) "已追更" else "追更") },
+                                        )
+                                    }
                                     if (album.episodeList.size > 6) {
                                         TextButton(onClick = { showChapterPickerSheet = true }) {
                                             Text("全部展开")
@@ -558,6 +568,8 @@ fun AlbumDetailScreen(
                             viewModel.setReplyTarget(target)
                             showCommentsSheet = true
                         },
+                        canDeleteComment = viewModel::canDeleteComment,
+                        onDeleteClick = viewModel::deleteComment,
                         modifier = Modifier.padding(horizontal = 16.dp),
                     )
                 }
@@ -686,6 +698,8 @@ fun AlbumDetailScreen(
                         CommentThreadCard(
                             comment = comment,
                             onReplyClick = { viewModel.setReplyTarget(it) },
+                            canDeleteComment = viewModel::canDeleteComment,
+                            onDeleteClick = viewModel::deleteComment,
                         )
                     }
                     if (!commentsState.isInitialLoading) {

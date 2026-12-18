@@ -252,20 +252,30 @@ class JmHtmlClient(
         time: JmTimeRange,
         category: JmCategory,
         subCategory: String?,
+        year: Int?,
+        month: Int?,
     ): JmSearchPage {
+        if (orderBy == JmOrderBy.OLD) {
+            throw UnsupportedOperationException("最旧排序 (JmOrderBy.OLD) 仅移动端 API 客户端支持")
+        }
         ensureInitialized()
-        val cacheKey = "html_search:$searchQuery:$page:${target.mainTag}:${orderBy.value}:${time.value}:${category.value}:$subCategory"
+        val cacheKey = "html_search:$searchQuery:$page:${target.mainTag}:${orderBy.value}:${time.value}:${category.value}:$subCategory:$year:$month"
         return cached(cacheKey) {
             val path = buildCategoryPath(API_SEARCH, category, subCategory)
+            val query = buildMap {
+                put("main_tag", target.mainTag.toString())
+                put("search_query", searchQuery)
+                put("page", page.toString())
+                put("o", orderBy.value)
+                put("t", if (year != null) "c" else time.value)
+                if (year != null) {
+                    put("y", year.toString())
+                    put("mo", month?.toString() ?: "0")
+                }
+            }
             val resp = getJmHtml(
                 path = path,
-                queryParams = mapOf(
-                    "main_tag" to target.mainTag.toString(),
-                    "search_query" to searchQuery,
-                    "page" to page.toString(),
-                    "o" to orderBy.value,
-                    "t" to time.value,
-                ),
+                queryParams = query,
             )
             if (resp.redirectCount != 0 && "/album/" in resp.url) {
                 JmSearchPage.wrapSingleAlbum(JmTextParser.parseHtmlAlbum(resp.bodyText), page)
@@ -293,6 +303,84 @@ class JmHtmlClient(
             ),
         )
         return JmTextParser.parseHtmlCategoryPage(resp.bodyText, page)
+    }
+
+    override suspend fun getWeek(): JmWeekInfo {
+        ensureInitialized()
+        val resp = getJmHtml(API_WEEK)
+        return JmTextParser.parseHtmlWeekInfo(resp.bodyText)
+    }
+
+    override suspend fun weekFilter(
+        categoryId: String?,
+        weekType: String,
+        page: Int,
+    ): JmWeekPage {
+        require(page >= 1) { "页码必须大于等于 1: $page" }
+        if (page > 1) return JmWeekPage(emptyList(), 0, page)
+        ensureInitialized()
+        val path = if (!categoryId.isNullOrBlank()) "$API_WEEK/$categoryId" else API_WEEK
+        val query = if (weekType.isNotBlank()) mapOf("type" to weekType) else emptyMap()
+        val resp = getJmHtml(path, query)
+        return JmTextParser.parseHtmlWeekPage(resp.bodyText, page)
+    }
+
+    override suspend fun albumTracking(
+        page: Int,
+        username: String,
+    ): JmTrackingPage {
+        require(page >= 1) { "页码必须大于等于 1: $page" }
+        return withSingleReauth {
+            ensureInitialized()
+            val user = username.ifBlank { currentUsername }
+                ?: throw JmException("读取追更列表需要传入 username，或者先调用 login 方法")
+            val path = "/user/$user/tracking"
+            val query = if (page > 1) mapOf("page" to page.toString()) else emptyMap()
+            val resp = getJmHtml(path, query)
+            raiseIfAuthExpired(resp, path)
+            JmTextParser.parseHtmlTrackingPage(resp.bodyText, page)
+        }
+    }
+
+    override suspend fun isAlbumTracked(albumId: String): Boolean {
+        throw UnsupportedOperationException("查询追更状态仅移动端 API 客户端支持")
+    }
+
+    override suspend fun toggleAlbumTracking(albumId: String): Boolean {
+        throw UnsupportedOperationException("切换追更状态仅移动端 API 客户端支持")
+    }
+
+    override suspend fun getUserProfile(
+        userId: String?,
+        username: String,
+    ): JmUserProfile = withSingleReauth {
+        ensureInitialized()
+        val user = username.ifBlank { currentUsername }
+            ?: throw JmException("读取用户资料需要传入 username，或者先调用 login 方法")
+        val path = "/user/$user"
+        val resp = getJmHtml(path)
+        raiseIfAuthExpired(resp, path)
+        JmTextParser.parseHtmlUserProfile(resp.bodyText)
+    }
+
+    override suspend fun deleteComment(commentId: String, albumId: String?): Boolean {
+        throw UnsupportedOperationException("删除评论仅移动端 API 客户端支持")
+    }
+
+    override suspend fun getFavoriteTags(): List<String> {
+        throw UnsupportedOperationException("收藏标签仅移动端 API 客户端支持")
+    }
+
+    override suspend fun updateFavoriteTags(tags: List<String>, remove: Boolean): Boolean {
+        throw UnsupportedOperationException("修改收藏标签仅移动端 API 客户端支持")
+    }
+
+    override suspend fun getNovelDetail(novelId: String): JmNovelDetail {
+        throw UnsupportedOperationException("禁漫小说仅移动端 API 客户端支持")
+    }
+
+    override suspend fun getNovelChapter(ncid: String, lang: String?): JmNovelChapterContent {
+        throw UnsupportedOperationException("禁漫小说章节仅移动端 API 客户端支持")
     }
 
     override suspend fun login(username: String, password: String): JmLoginResult {
@@ -540,20 +628,25 @@ class JmHtmlClient(
         dailyId: String?,
         userId: String?,
         oldStep: Int,
+        date: String?,
     ): JmDailyCheckinResult {
-        ensureInitialized()
-        val resolvedDailyId = resolveDailyId(dailyId)
-        val resp = executeWithRetry(
-            urlOrPath = "/ajax/user_daily_sign",
-            method = JmHttpRequest.Method.POST,
-            formBody = mapOf(
-                "daily_id" to resolvedDailyId,
-                "oldStep" to oldStep.toString(),
-            ),
-        )
-        if (resp.statusCode != 200) {
-            throw JmResponseException("签到请求失败，HTTP状态码: ${resp.statusCode}", resp.statusCode, resp.url)
-        }
+        require(date.isNullOrBlank()) { "补签 (date 参数) 仅移动端 API 客户端支持" }
+        return withSingleReauth {
+            ensureInitialized()
+            val resolvedDailyId = resolveDailyId(dailyId)
+            val resp = executeWithRetry(
+                urlOrPath = API_DAILY_SIGN,
+                method = JmHttpRequest.Method.POST,
+                formBody = mapOf(
+                    "daily_id" to resolvedDailyId,
+                    "oldStep" to oldStep.toString(),
+                ),
+                retryTimesOverride = 0,
+            )
+            raiseIfAuthExpired(resp, API_DAILY_SIGN)
+            if (resp.statusCode != 200) {
+                throw JmResponseException("签到请求失败，HTTP状态码: ${resp.statusCode}", resp.statusCode, resp.url)
+            }
         val jsonObj = JmTextParser.tryParseJsonObject(resp.bodyText)
         val statusVal = (jsonObj["status"] as? JsonPrimitive)?.intOrNull
         val errorVal = (jsonObj["error"] as? JsonPrimitive)?.contentOrNull
@@ -570,7 +663,8 @@ class JmHtmlClient(
                 resp.url,
             )
         }
-        return JmDailyCheckinResult(status = checkinStatus, message = msg)
+            JmDailyCheckinResult(status = checkinStatus, message = msg)
+        }
     }
 
     // ==================== Private HTML Helpers ====================
@@ -721,6 +815,8 @@ class JmHtmlClient(
     companion object {
         const val API_SEARCH = "/search/photos"
         const val API_CATEGORY = "/albums"
+        const val API_WEEK = "/week"
+        const val API_DAILY_SIGN = "/ajax/user_daily_sign"
         const val API_ALBUM_PAGINATION = "/ajax/album_pagination"
         const val API_FORUM = "/ajax/forum_more"
         const val API_VOTE_ALBUM = "/ajax/vote_album"

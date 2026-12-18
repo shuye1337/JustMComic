@@ -26,6 +26,8 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Sell
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Tune
@@ -33,6 +35,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
@@ -62,11 +65,14 @@ fun ProfileScreen(
     onOpenLogin: () -> Unit,
     onOpenDailyCheckin: () -> Unit,
     onOpenForum: () -> Unit,
+    onOpenFavoriteTags: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val session by viewModel.session.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val profileDetail by viewModel.profileDetail.collectAsStateWithLifecycle()
     var showLogoutDialog by remember { mutableStateOf(false) }
+    var showProfileDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier
@@ -228,6 +234,30 @@ fun ProfileScreen(
                                 modifier = Modifier.weight(1f),
                             )
                         }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(onClick = {
+                                viewModel.refreshProfile()
+                                showProfileDialog = true
+                            }) {
+                                Text("查看详细资料")
+                            }
+                            if (settings.clientMode == ClientProtocolMode.API) {
+                                TextButton(onClick = onOpenFavoriteTags) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Sell,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("收藏标签")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -310,6 +340,67 @@ fun ProfileScreen(
                 Text("打开完整设置中心")
             }
         }
+    }
+
+    if (showProfileDialog) {
+        val profile = profileDetail.profile
+        AlertDialog(
+            onDismissRequest = { showProfileDialog = false },
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("用户资料")
+                    IconButton(onClick = { viewModel.refreshProfile() }) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "刷新资料")
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    when {
+                        profileDetail.isLoading && profile == null -> Text("正在读取最新资料…")
+                        profile == null -> Text(profileDetail.errorMessage ?: "暂无详细资料")
+                        else -> {
+                            val entries = buildList {
+                                if (profile.username.isNotBlank()) add("用户名" to profile.username)
+                                if (profile.userId.isNotBlank()) add("UID" to profile.userId)
+                                if (profile.level.isNotBlank()) add("等级" to profile.level)
+                                if (profile.exp.isNotBlank()) add("经验" to profile.exp)
+                                profile.fields.entries
+                                    .filterNot { it.key in setOf("username", "uid", "level", "exp") }
+                                    .take(10)
+                                    .forEach { add(it.key to it.value) }
+                            }
+                            entries.forEach { (k, v) ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = k,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Text(
+                                        text = v,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showProfileDialog = false }) { Text("关闭") }
+            },
+        )
     }
 
     if (showLogoutDialog) {

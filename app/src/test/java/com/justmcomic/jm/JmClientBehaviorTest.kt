@@ -600,4 +600,239 @@ class JmClientBehaviorTest {
         assertEquals(1, alwaysReauthCalls)
         assertEquals(2, alwaysExpiredTransport.recordedRequests.size)
     }
+
+    @Test
+    fun `JmApiClient detects new auth_expired shapes and supports raw boolean data`() = runTest {
+        val transport = FakeTransport { req ->
+            val ts = req.headers["tokenparam"]?.substringBefore(',').orEmpty()
+            when {
+                req.url.endsWith("/album_sertracking") && req.method == JmHttpRequest.Method.GET ->
+                    JmHttpResponse(200, req.url, """{"code":200,"data":true}""".toByteArray(Charsets.UTF_8))
+
+                req.url.endsWith("/favorite") -> {
+                    val encrypted = JmCryptoTest.encryptForTest("""{"status":"fail","msg":"請先登入會員"}""", ts)
+                    JmHttpResponse(200, req.url, """{"code":200,"data":"$encrypted"}""".toByteArray(Charsets.UTF_8))
+                }
+
+                req.url.endsWith("/album_tracking") ->
+                    JmHttpResponse(401, req.url, """{"code":401,"data":[],"errorMsg":"Authentication fail."}""".toByteArray(Charsets.UTF_8))
+
+                else -> error("Unexpected: ${req.url}")
+            }
+        }
+        val client = JmApiClient(
+            config = JmClientConfig(autoUpdateDomain = false, requireCookies = false, customDomains = listOf("api1.test.local")),
+            transport = transport,
+        )
+
+        assertTrue(client.isAlbumTracked("12345"))
+
+        try {
+            client.favoriteFolder()
+            fail("Expected JmAuthExpiredException for encrypted fail status")
+        } catch (_: JmAuthExpiredException) {
+        }
+
+        try {
+            client.albumTracking()
+            fail("Expected JmAuthExpiredException for Authentication fail.")
+        } catch (_: JmAuthExpiredException) {
+        }
+    }
+
+    @Test
+    fun `JmApiClient supports 94d2edf endpoints, search year-month, subCategory, and novel endpoints`() = runTest {
+        val transport = FakeTransport { req ->
+            val ts = req.headers["tokenparam"]?.substringBefore(',').orEmpty()
+            when {
+                req.url.endsWith("/categories/filter") ->
+                    apiOkResponse(req.url, """{"total":"1","content":[{"id":"101","name":"Cat","author":"A"}]}""", ts)
+
+                req.url.endsWith("/search") ->
+                    apiOkResponse(req.url, """{"total":"1","content":[{"id":"102","name":"Search","author":"B"}]}""", ts)
+
+                req.url.endsWith("/daily_chk") ->
+                    apiOkResponse(req.url, """{"msg":"補簽成功"}""", ts)
+
+                req.url.endsWith("/week") ->
+                    apiOkResponse(req.url, """{"categories":[{"id":"270","title":"270期","time":"2026-12-12"}],"type":[{"id":"manga","title":"日漫"}]}""", ts)
+
+                req.url.endsWith("/week/filter") ->
+                    apiOkResponse(req.url, """{"total":1,"list":[{"id":"103","name":"WeekItem","author":"C"}]}""", ts)
+
+                req.url.endsWith("/album_tracking") ->
+                    apiOkResponse(req.url, """{"totalCnt":1,"item":[{"id":"104","name":"TrackItem","author":"D"}]}""", ts)
+
+                req.url.endsWith("/album_sertracking") && req.method == JmHttpRequest.Method.POST ->
+                    apiOkResponse(req.url, """{"status":"ok","msg":"已切換追更"}""", ts)
+
+                req.url.endsWith("/comment_delete") ->
+                    apiOkResponse(req.url, """{"status":"ok","msg":"刪除成功"}""", ts)
+
+                req.url.endsWith("/useredit/77") ->
+                    apiOkResponse(req.url, """{"uid":"77","username":"tester","level":"3","password":"x"}""", ts)
+
+                req.url.endsWith("/tags_favorite") ->
+                    apiOkResponse(req.url, """["全彩","中文"]""", ts)
+
+                req.url.endsWith("/tags_favorite_update") ->
+                    apiOkResponse(req.url, """{"status":"ok","msg":"已更新"}""", ts)
+
+                req.url.endsWith("/novel") ->
+                    apiOkResponse(
+                        req.url,
+                        """{"id":"99","name":"小說標題","author":"作者","images":"/media/novels/99.jpg","description":"簡介","serial_status":"Ongoing","total_views":"10","likes":"2","tags":[],"series":[{"id":"1","NCID":"nc1","title":"Ch1","sort":"1","is_need_buy_nc":"0","is_buy_ok":"1"}],"related_list":[]}""",
+                        ts,
+                    )
+
+                req.url.endsWith("/novelchapters") ->
+                    apiOkResponse(req.url, """{"name":"Ch1","content":"<p>內容</p>"}""", ts)
+
+                else -> error("Unexpected: ${req.method} ${req.url}")
+            }
+        }
+
+        val client = JmApiClient(
+            config = JmClientConfig(
+                autoUpdateDomain = false,
+                requireCookies = false,
+                customDomains = listOf("api1.test.local"),
+                initialUserId = "77",
+            ),
+            transport = transport,
+        )
+
+        val catPage = client.categoriesFilter(
+            category = JmCategory.ANOTHER,
+            subCategory = JmSubCategory.ANOTHER_COSPLAY,
+        )
+        assertEquals(1, catPage.items.size)
+        val catReq = transport.recordedRequests.last()
+        assertEquals("another_cosplay", catReq.queryParams["c"])
+
+        client.search(
+            searchQuery = "test",
+            orderBy = JmOrderBy.OLD,
+            year = 2025,
+            month = 11,
+        )
+        val searchReq = transport.recordedRequests.last()
+        assertEquals("old", searchReq.queryParams["o"])
+        assertEquals("2025", searchReq.queryParams["y"])
+        assertEquals("11", searchReq.queryParams["m"])
+
+        val checkinRes = client.dailyCheckin("77", date = "2026-12-01")
+        assertTrue(checkinRes.isSuccess)
+        assertEquals("2026-12-01", transport.recordedRequests.last().formBody["date"])
+
+        assertEquals("270", client.getWeek().categories.first().id)
+        assertEquals("103", client.weekFilter("270", "manga", 1).items.first().id)
+        assertEquals("104", client.albumTracking(1).items.first().id)
+        assertTrue(client.toggleAlbumTracking("104"))
+        assertTrue(client.deleteComment("999", "104"))
+        assertEquals("tester", client.getUserProfile().username)
+        assertEquals(listOf("全彩", "中文"), client.getFavoriteTags())
+        assertTrue(client.updateFavoriteTags(listOf("全彩"), remove = false))
+        assertEquals("小說標題", client.getNovelDetail("99").title)
+        assertEquals(listOf("內容"), client.getNovelChapter("nc1").paragraphs)
+    }
+
+    @Test
+    fun `JmHtmlClient handles search year-month, week, tracking, profile, and rejects API-only methods`() = runTest {
+        val transport = FakeTransport { req ->
+            when {
+                req.url.contains("/search/photos") ->
+                    JmHttpResponse(
+                        200,
+                        req.url,
+                        """<div class="well well-sm"><span class="search-pagination-total">共 12 部</span></div><div class="row"></div>""".toByteArray(Charsets.UTF_8),
+                    )
+
+                req.url == "https://web1.test.local/week" ->
+                    JmHttpResponse(
+                        200,
+                        req.url,
+                        """<li class="week-time-item"><a href="/week/270?type=manga"><p class="week-title">第270期</p><p class="week-time">2026-12-12</p></a></li>""".toByteArray(Charsets.UTF_8),
+                    )
+
+                req.url.startsWith("https://web1.test.local/week/270") ->
+                    JmHttpResponse(
+                        200,
+                        req.url,
+                        """<li class="week-time-item"><a href="/week/270?type=manga"><p class="week-title">第270期</p><p class="week-time">2026-12-12</p></a></li><div class="video-text-block"><a href="/album/501/w">w</a><span class="video-title">W</span></div>""".toByteArray(Charsets.UTF_8),
+                    )
+
+                req.url.contains("/user/demo/tracking") ->
+                    JmHttpResponse(
+                        200,
+                        req.url,
+                        """總數 : 1 <form id="watch_form"><div class="row"><a href="/album/502/t">t</a><span class="video-title">T</span></div></form>""".toByteArray(Charsets.UTF_8),
+                    )
+
+                req.url.endsWith("/user/demo") ->
+                    JmHttpResponse(
+                        200,
+                        req.url,
+                        """<div class="header-username">demo</div><div class="user-current-title">Lv.2</div>""".toByteArray(Charsets.UTF_8),
+                    )
+
+                req.url.endsWith("/ajax/user_daily_sign") ->
+                    JmHttpResponse(200, "https://web1.test.local/login", "login".toByteArray(Charsets.UTF_8))
+
+                else -> error("Unexpected HTML request: ${req.url}")
+            }
+        }
+
+        val client = JmHtmlClient(
+            config = JmClientConfig(
+                autoUpdateDomain = false,
+                requireCookies = false,
+                customDomains = listOf("web1.test.local"),
+                initialUsername = "demo",
+            ),
+            transport = transport,
+        )
+
+        val searchPage = client.search("q", year = 2024, month = 5)
+        assertEquals(12, searchPage.total)
+        val searchReq = transport.recordedRequests.last()
+        assertEquals("c", searchReq.queryParams["t"])
+        assertEquals("2024", searchReq.queryParams["y"])
+        assertEquals("5", searchReq.queryParams["mo"])
+
+        assertEquals("270", client.getWeek().categories.first().id)
+        assertEquals("501", client.weekFilter("270", "manga", 1).items.first().id)
+        assertEquals("502", client.albumTracking(1).items.first().id)
+        assertEquals("demo", client.getUserProfile().username)
+
+        try {
+            client.dailyCheckin("1", date = "2026-12-01")
+            fail("Expected IllegalArgumentException for HTML dailyCheckin date")
+        } catch (_: IllegalArgumentException) {
+        }
+
+        try {
+            client.dailyCheckin("1")
+            fail("Expected JmAuthExpiredException for HTML dailyCheckin login redirect")
+        } catch (_: JmAuthExpiredException) {
+        }
+
+        val unsupportedChecks: List<suspend () -> Unit> = listOf(
+            { client.search("q", orderBy = JmOrderBy.OLD) },
+            { client.isAlbumTracked("1") },
+            { client.toggleAlbumTracking("1") },
+            { client.deleteComment("1", "2") },
+            { client.getFavoriteTags() },
+            { client.updateFavoriteTags(listOf("a"), remove = false) },
+            { client.getNovelDetail("1") },
+            { client.getNovelChapter("nc1") },
+        )
+        for (check in unsupportedChecks) {
+            try {
+                check()
+                fail("Expected UnsupportedOperationException")
+            } catch (_: UnsupportedOperationException) {
+            }
+        }
+    }
 }

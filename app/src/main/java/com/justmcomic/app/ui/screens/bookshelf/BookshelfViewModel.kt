@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 
 enum class BookshelfTab(val title: String) {
     FAVORITES("收藏"),
+    TRACKING("追更"),
     HISTORY("历史"),
     OFFLINE("离线"),
 }
@@ -79,12 +80,42 @@ class BookshelfViewModel(
         )
     }
 
+    val trackingController = PagedListController<JmAlbumSummary>(
+        scope = viewModelScope,
+        startPageProvider = { 1 },
+        itemKey = { it.id },
+        onError = clientManager::handleAuthExceptionIfNeeded,
+    ) { page ->
+        val user = authSessionRepository.current
+            ?: throw IllegalStateException("请先登录账号")
+        val res = clientManager.currentClient().albumTracking(
+            page = page,
+            username = user.username,
+        )
+        PagedPageResult(
+            items = res.items,
+            hasMore = page < res.pageCount,
+            total = res.total,
+        )
+    }
+
     init {
         viewModelScope.launch {
             authSessionRepository.session.collect { sess ->
                 if (sess != null && !sess.isExpired) {
                     favoritesController.ensureLoaded()
                 }
+            }
+        }
+    }
+
+    fun onTabSelected(tab: BookshelfTab) {
+        val sess = authSessionRepository.current
+        if (sess != null && !sess.isExpired) {
+            when (tab) {
+                BookshelfTab.FAVORITES -> favoritesController.ensureLoaded()
+                BookshelfTab.TRACKING -> trackingController.ensureLoaded()
+                else -> Unit
             }
         }
     }
