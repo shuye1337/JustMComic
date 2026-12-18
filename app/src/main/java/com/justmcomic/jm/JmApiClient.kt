@@ -1,6 +1,7 @@
 package com.justmcomic.jm
 
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,18 +42,28 @@ class JmApiClient(
     private var cachedFixedAuth: Triple<Long, String, String>? = null
 
     override suspend fun ensureInitialized() {
-        if (initialized) return
-        initMutex.withLock {
-            if (initialized) return
-            if (config.autoUpdateDomain && config.customDomains.isEmpty()) {
-                val updated = fetchLatestApiDomains()
-                if (updated.isNotEmpty()) {
-                    setDomainList(updated)
+        var settingAppliedFromProbe = false
+        if (!initialized) {
+            initMutex.withLock {
+                if (!initialized) {
+                    if (config.autoUpdateDomain && config.customDomains.isEmpty()) {
+                        val updated = fetchLatestApiDomains()
+                        if (updated.isNotEmpty()) {
+                            setDomainList(updated)
+                        }
+                    }
+                    if (config.autoSelectBestRoute && getDomainList().size > 1) {
+                        val best = probeApiDomainsInternal()
+                        if (best != null) {
+                            applySettingResponse(best.first, best.second)
+                            settingAppliedFromProbe = true
+                        }
+                    }
+                    initialized = true
                 }
             }
-            initialized = true
         }
-        if (config.requireCookies && cookiesMap.isEmpty()) {
+        if (config.requireCookies && cookiesMap.isEmpty() && !settingAppliedFromProbe) {
             initMutex.withLock {
                 if (cookiesMap.isEmpty()) {
                     val (_, rawResp) = requestSettingInternal()
@@ -62,6 +73,116 @@ class JmApiClient(
                 }
             }
         }
+    }
+
+    override suspend fun selectBestRoutes(): List<RouteLatency> {
+        if (config.autoUpdateDomain && config.customDomains.isEmpty()) {
+            val updated = fetchLatestApiDomains()
+            if (updated.isNotEmpty()) {
+                setDomainList(updated)
+            }
+        }
+        val best = probeApiDomainsInternal()
+        if (best != null) {
+            applySettingResponse(best.first, best.second)
+        }
+        probeImageDomainsInternal()
+        return getDomainList().map { domain ->
+            RouteLatency(
+                domain = domain,
+                latencyMs = domainLatencyMs[domain],
+                failCount = domainFailCounts[domain] ?: 0,
+            )
+        }
+    }
+
+    private suspend fun probeApiDomainsInternal(): Pair<JmHttpResponse, JsonObject>? {
+        val candidates = getDomainList()
+        if (candidates.isEmpty()) return null
+        val (ts, headers) = buildHeadersAndTs(API_SETTING)
+        val results = coroutineScope {
+            candidates.map { domain ->
+                async {
+                    val url = JmTextParser.formatUrl(API_SETTING, domain)
+                    val startNs = System.nanoTime()
+                    try {
+                        val resp = transport.execute(
+                            JmHttpRequest(
+                                url = url,
+                                method = JmHttpRequest.Method.GET,
+                                headers = headers,
+                                cookies = cookiesMap,
+                            )
+                        )
+                        validateResponseForRetry(resp, isImage = false, ts = ts)
+                        val decoded = decodeAndValidateApiResponse(resp, ts) as? JsonObject
+                            ?: throw JmResponseException("setting 响应不是 JSON 对象", resp.statusCode, resp.url)
+                        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                        recordDomainResult(domain, elapsedMs, isImage = false, success = true)
+                        Triple(elapsedMs, resp, decoded)
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        recordDomainResult(domain, latencyMs = null, isImage = false, success = false)
+                        null
+                    }
+                }
+            }.awaitAll()
+        }
+        reorderDomainsByHealth(isImage = false)
+        return results.filterNotNull().minByOrNull { it.first }?.let { it.second to it.third }
+    }
+
+    private suspend fun probeImageDomainsInternal() {
+        val candidates = getImageDomainList()
+        if (candidates.size <= 1) return
+        val imageHeaders = JmConstants.APP_HEADERS_TEMPLATE + JmConstants.APP_HEADERS_IMAGE
+        coroutineScope {
+            candidates.map { domain ->
+                async {
+                    val url = JmTextParser.formatUrl("/media/albums/blank.jpg", domain)
+                    val startNs = System.nanoTime()
+                    try {
+                        val resp = transport.execute(
+                            JmHttpRequest(
+                                url = url,
+                                method = JmHttpRequest.Method.GET,
+                                headers = imageHeaders,
+                            )
+                        )
+                        if (resp.statusCode in 200..399) {
+                            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                            recordDomainResult(domain, elapsedMs, isImage = true, success = true)
+                        } else {
+                            recordDomainResult(domain, latencyMs = null, isImage = true, success = false)
+                        }
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        recordDomainResult(domain, latencyMs = null, isImage = true, success = false)
+                    }
+                }
+            }.awaitAll()
+        }
+        reorderDomainsByHealth(isImage = true)
+    }
+
+    private fun applySettingResponse(resp: JmHttpResponse, jsonObj: JsonObject): JmSettingResult {
+        val imgHost = (jsonObj["img_host"] as? JsonPrimitive)?.contentOrNull
+        if (config.autoUpdateDomain) {
+            registerImageDomainFirst(imgHost)
+        }
+        val jm3Version = (jsonObj["jm3_version"] as? JsonPrimitive)?.contentOrNull
+        if (
+            config.useNewerAppVersion &&
+            !jm3Version.isNullOrBlank() &&
+            JmTextParser.compareVersions(jm3Version, appVersion) > 0
+        ) {
+            appVersion = jm3Version
+            cachedFixedAuth = null
+        }
+        if (config.requireCookies && cookiesMap.isEmpty() && resp.cookies.isNotEmpty()) {
+            cookiesMap = resp.cookies
+        }
+        return JmSettingResult(imgHost = imgHost, jm3Version = jm3Version, rawJson = jsonObj)
     }
 
     /**
@@ -99,20 +220,8 @@ class JmApiClient(
 
     private suspend fun requestSettingInternal(): Pair<JmSettingResult, JmHttpResponse> {
         val (resp, jsonObj) = requestApiObject(API_SETTING)
-        val imgHost = (jsonObj["img_host"] as? JsonPrimitive)?.contentOrNull
-        if (config.autoUpdateDomain) {
-            registerImageDomainFirst(imgHost)
-        }
-        val jm3Version = (jsonObj["jm3_version"] as? JsonPrimitive)?.contentOrNull
-        if (
-            config.useNewerAppVersion &&
-            !jm3Version.isNullOrBlank() &&
-            JmTextParser.compareVersions(jm3Version, appVersion) > 0
-        ) {
-            appVersion = jm3Version
-            cachedFixedAuth = null
-        }
-        return JmSettingResult(imgHost = imgHost, jm3Version = jm3Version, rawJson = jsonObj) to resp
+        val result = applySettingResponse(resp, jsonObj)
+        return result to resp
     }
 
     override suspend fun getAlbumDetail(albumId: String, allowRedirect: Boolean): JmAlbumDetail {

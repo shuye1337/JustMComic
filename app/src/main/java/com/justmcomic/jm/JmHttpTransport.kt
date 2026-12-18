@@ -8,8 +8,11 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
+import java.util.zip.InflaterInputStream
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -110,6 +113,8 @@ class OkHttpTransport(
 
         val okReqBuilder = Request.Builder().url(urlBuilder.build())
         for ((k, v) in request.headers) {
+            // Let OkHttp manage Accept-Encoding so transparent GZIP decompression stays active.
+            if (k.equals("Accept-Encoding", ignoreCase = true)) continue
             okReqBuilder.header(k, v)
         }
         if (request.cookies.isNotEmpty()) {
@@ -143,7 +148,11 @@ class OkHttpTransport(
                 override fun onResponse(call: Call, response: Response) {
                     response.use { resp ->
                         try {
-                            val bytes = resp.body.bytes()
+                            val rawBytes = resp.body.bytes()
+                            val bytes = maybeDecompressBody(
+                                rawBytes = rawBytes,
+                                contentEncoding = resp.header("Content-Encoding"),
+                            )
                             val headerMap = resp.headers.toMultimap()
                             val parsedCookies = parseSetCookies(resp.headers.values("Set-Cookie"))
                             var redirects = 0
@@ -175,6 +184,27 @@ class OkHttpTransport(
     }
 
     companion object {
+        internal fun maybeDecompressBody(rawBytes: ByteArray, contentEncoding: String?): ByteArray {
+            if (rawBytes.isEmpty()) return rawBytes
+            val encoding = contentEncoding?.trim()?.lowercase().orEmpty()
+            val looksLikeGzip = rawBytes.size >= 2 &&
+                rawBytes[0] == 0x1F.toByte() &&
+                rawBytes[1] == 0x8B.toByte()
+            return when {
+                encoding == "gzip" || (encoding.isEmpty() && looksLikeGzip) -> {
+                    runCatching {
+                        GZIPInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() }
+                    }.getOrDefault(rawBytes)
+                }
+                encoding == "deflate" -> {
+                    runCatching {
+                        InflaterInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() }
+                    }.getOrDefault(rawBytes)
+                }
+                else -> rawBytes
+            }
+        }
+
         internal fun parseSetCookies(setCookieHeaders: List<String>): Map<String, String> {
             if (setCookieHeaders.isEmpty()) return emptyMap()
             val result = LinkedHashMap<String, String>()

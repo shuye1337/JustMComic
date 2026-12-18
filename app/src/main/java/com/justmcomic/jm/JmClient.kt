@@ -22,6 +22,9 @@ interface JmClient {
     fun setDomainList(domains: List<String>)
     fun getImageDomainList(): List<String>
     fun setImageDomainList(domains: List<String>)
+    fun getDomainLatencies(): Map<String, Long> = emptyMap()
+    fun getImageDomainLatencies(): Map<String, Long> = emptyMap()
+    suspend fun selectBestRoutes(): List<RouteLatency> = emptyList()
     fun getCookies(): Map<String, String>
     fun setCookies(cookies: Map<String, String>)
     fun clearCache()
@@ -396,6 +399,15 @@ interface JmClient {
 }
 
 /**
+ * Measured health & latency snapshot for a candidate domain route.
+ */
+data class RouteLatency(
+    val domain: String,
+    val latencyMs: Long?,
+    val failCount: Int,
+)
+
+/**
  * Shared client infrastructure: domain health-based failover, retry loop, image fetching, and optional cache.
  */
 abstract class AbstractJmClient(
@@ -411,8 +423,10 @@ abstract class AbstractJmClient(
         config.customImageDomains.ifEmpty { JmConstants.DEFAULT_DOMAIN_IMAGE_LIST.shuffled() }
     ).toMutableList()
 
-    private val domainFailCounts = ConcurrentHashMap<String, Int>()
-    private val imageDomainFailCounts = ConcurrentHashMap<String, Int>()
+    protected val domainFailCounts = ConcurrentHashMap<String, Int>()
+    protected val imageDomainFailCounts = ConcurrentHashMap<String, Int>()
+    protected val domainLatencyMs = ConcurrentHashMap<String, Long>()
+    protected val imageDomainLatencyMs = ConcurrentHashMap<String, Long>()
 
     @Volatile
     protected var cookiesMap: Map<String, String> = config.initialCookies.toMap()
@@ -436,6 +450,41 @@ abstract class AbstractJmClient(
     }
 
     override fun getImageDomainList(): List<String> = domainLock.withLock { imageDomains.toList() }
+
+    override fun getDomainLatencies(): Map<String, Long> = domainLatencyMs.toMap()
+
+    override fun getImageDomainLatencies(): Map<String, Long> = imageDomainLatencyMs.toMap()
+
+    protected fun recordDomainResult(domain: String, latencyMs: Long?, isImage: Boolean, success: Boolean) {
+        val failMap = if (isImage) imageDomainFailCounts else domainFailCounts
+        val latMap = if (isImage) imageDomainLatencyMs else domainLatencyMs
+        if (success) {
+            failMap.remove(domain)
+            if (latencyMs != null) {
+                latMap.compute(domain) { _, prev ->
+                    if (prev == null) latencyMs else ((prev * 6 + latencyMs * 4) / 10)
+                }
+            }
+        } else {
+            failMap.merge(domain, 1) { old, one -> old + one }
+        }
+    }
+
+    protected fun reorderDomainsByHealth(isImage: Boolean) {
+        val failMap = if (isImage) imageDomainFailCounts else domainFailCounts
+        val latMap = if (isImage) imageDomainLatencyMs else domainLatencyMs
+        domainLock.withLock {
+            val target = if (isImage) imageDomains else domains
+            val sorted = target.sortedWith(
+                compareBy<String>(
+                    { failMap[it] ?: 0 },
+                    { latMap[it] ?: Long.MAX_VALUE },
+                )
+            )
+            target.clear()
+            target.addAll(sorted)
+        }
+    }
 
     override fun setImageDomainList(domains: List<String>) {
         val cleaned = domains.map { JmTextParser.parseToJmDomain(it) }.filter { it.isNotEmpty() }
@@ -529,6 +578,8 @@ abstract class AbstractJmClient(
         val candidates: List<String>?
         val reqPath: String?
         val failMap: ConcurrentHashMap<String, Int>?
+        val latencyMap: ConcurrentHashMap<String, Long>?
+        val isImageTarget: Boolean
 
         if (isPath) {
             val currentDomains = getDomainList()
@@ -538,6 +589,8 @@ abstract class AbstractJmClient(
             reqPath = urlOrPath
             candidates = currentDomains
             failMap = domainFailCounts
+            latencyMap = domainLatencyMs
+            isImageTarget = false
         } else if (isImage) {
             val mediaInfo = JmTextParser.parseJmMediaUrl(
                 url = urlOrPath,
@@ -548,23 +601,34 @@ abstract class AbstractJmClient(
                 reqPath = mediaInfo.mediaPath
                 candidates = mediaInfo.candidateDomains
                 failMap = imageDomainFailCounts
+                latencyMap = imageDomainLatencyMs
+                isImageTarget = true
             } else {
                 reqPath = null
                 candidates = null
                 failMap = null
+                latencyMap = null
+                isImageTarget = false
             }
         } else {
             reqPath = null
             candidates = null
             failMap = null
+            latencyMap = null
+            isImageTarget = false
         }
 
         val effectiveCookies = cookiesOverride ?: cookiesMap
         val errors = ArrayList<RetryAttemptError>()
 
         for (retry in 0..maxRetry) {
-            val domain = if (candidates != null && failMap != null) {
-                candidates.minBy { failMap[it] ?: 0 }
+            val domain = if (candidates != null && failMap != null && latencyMap != null) {
+                candidates.minWith(
+                    compareBy<String>(
+                        { failMap[it] ?: 0 },
+                        { latencyMap[it] ?: Long.MAX_VALUE },
+                    )
+                )
             } else {
                 null
             }
@@ -575,6 +639,7 @@ abstract class AbstractJmClient(
             }
             val reqHeaders = prepareHeadersForRequest(headers, domain, isImage)
 
+            val startNs = System.nanoTime()
             try {
                 val resp = transport.execute(
                     JmHttpRequest(
@@ -588,6 +653,10 @@ abstract class AbstractJmClient(
                     )
                 )
                 validateResponseForRetry(resp, isImage, ts)
+                if (domain != null) {
+                    val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                    recordDomainResult(domain, elapsedMs, isImageTarget, success = true)
+                }
                 return resp
             } catch (e: JmAuthExpiredException) {
                 // Auth failures are terminal and should not burn retries across domains
@@ -596,8 +665,8 @@ abstract class AbstractJmClient(
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 if (e !is IOException && e !is JmException) throw e
 
-                if (domain != null && failMap != null) {
-                    failMap.merge(domain, 1) { old, one -> old + one }
+                if (domain != null) {
+                    recordDomainResult(domain, latencyMs = null, isImage = isImageTarget, success = false)
                 }
                 errors.add(RetryAttemptError(domain = domain, url = reqUrl, retryIndex = retry, error = e))
             }

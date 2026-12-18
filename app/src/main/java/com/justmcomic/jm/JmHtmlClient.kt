@@ -1,5 +1,8 @@
 package com.justmcomic.jm
 
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
@@ -29,9 +32,70 @@ class JmHtmlClient(
         if (getDomainList().isNotEmpty()) return
         domainInitMutex.withLock {
             if (getDomainList().isNotEmpty()) return
-            val discovered = discoverHtmlDomain()
-            setDomainList(listOf(discovered))
+            if (config.autoSelectBestRoute) {
+                val all = runCatching { discoverAllHtmlDomains() }.getOrDefault(emptyList())
+                val candidates = all.ifEmpty { listOf(discoverHtmlDomain()) }
+                setDomainList(candidates)
+                if (candidates.size > 1) {
+                    probeHtmlDomainsInternal()
+                }
+            } else {
+                val discovered = discoverHtmlDomain()
+                setDomainList(listOf(discovered))
+            }
         }
+    }
+
+    override suspend fun selectBestRoutes(): List<RouteLatency> {
+        if (config.customDomains.isEmpty()) {
+            val all = runCatching { discoverAllHtmlDomains() }.getOrDefault(emptyList())
+            if (all.isNotEmpty()) {
+                setDomainList(all)
+            } else if (getDomainList().isEmpty()) {
+                runCatching { discoverHtmlDomain() }.getOrNull()?.let { setDomainList(listOf(it)) }
+            }
+        }
+        probeHtmlDomainsInternal()
+        return getDomainList().map { domain ->
+            RouteLatency(
+                domain = domain,
+                latencyMs = domainLatencyMs[domain],
+                failCount = domainFailCounts[domain] ?: 0,
+            )
+        }
+    }
+
+    private suspend fun probeHtmlDomainsInternal() {
+        val candidates = getDomainList()
+        if (candidates.size <= 1) return
+        coroutineScope {
+            candidates.map { domain ->
+                async {
+                    val url = JmTextParser.formatUrl("/", domain)
+                    val startNs = System.nanoTime()
+                    try {
+                        val resp = transport.execute(
+                            JmHttpRequest(
+                                url = url,
+                                headers = JmConstants.newHtmlHeaders(domain),
+                                cookies = cookiesMap,
+                            )
+                        )
+                        if (resp.statusCode == 200) {
+                            validateHtmlSuccess(resp, "/")
+                            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                            recordDomainResult(domain, elapsedMs, isImage = false, success = true)
+                        } else {
+                            recordDomainResult(domain, latencyMs = null, isImage = false, success = false)
+                        }
+                    } catch (e: Exception) {
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        recordDomainResult(domain, latencyMs = null, isImage = false, success = false)
+                    }
+                }
+            }.awaitAll()
+        }
+        reorderDomainsByHealth(isImage = false)
     }
 
     /**

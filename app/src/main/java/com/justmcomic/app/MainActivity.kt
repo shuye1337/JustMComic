@@ -4,44 +4,32 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.LocalImageLoader
+import com.justmcomic.app.ui.navigation.JustMComicNavHost
 import com.justmcomic.app.ui.theme.JustMComicTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val container = (application as JustMComicApplication).container
+
         setContent {
-            JustMComicTheme {
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    Greeting(
-                        name = "JustMComic",
-                        modifier = Modifier.padding(innerPadding)
-                    )
+            val settings by container.settingsRepository.settings.collectAsStateWithLifecycle()
+
+            @Suppress("DEPRECATION")
+            CompositionLocalProvider(LocalImageLoader provides container.imageLoader) {
+                JustMComicTheme(
+                    themeMode = settings.themeMode,
+                    dynamicColor = settings.useDynamicColor,
+                    useAmoledDark = settings.useAmoledDark,
+                ) {
+                    JustMComicNavHost(container = container)
                 }
             }
         }
-    }
-}
-
-@Composable
-fun Greeting(name: String, modifier: Modifier = Modifier) {
-    Text(
-        text = "Hello $name!",
-        modifier = modifier
-    )
-}
-
-@Preview(showBackground = true)
-@Composable
-fun GreetingPreview() {
-    JustMComicTheme {
-        Greeting("JustMComic")
     }
 }

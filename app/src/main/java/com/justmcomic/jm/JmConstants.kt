@@ -214,6 +214,7 @@ data class JmClientConfig(
     val enableCache: Boolean = false,
     val useFixedTimestamp: Boolean = true,
     val autoUpdateDomain: Boolean = true,
+    val autoSelectBestRoute: Boolean = false,
     val requireCookies: Boolean = true,
     val useNewerAppVersion: Boolean = true,
     val customDomains: List<String> = emptyList(),

@@ -366,4 +366,69 @@ class JmClientBehaviorTest {
         assertEquals("1492091", req.formBody["album_id"])
         assertEquals("likes", req.formBody["vote"])
     }
+
+    @Test
+    fun `JmApiClient with autoSelectBestRoute probes domains concurrently and picks fastest healthy node`() = runTest {
+        val encryptedDomainList = JmCryptoTest.encryptForTest(
+            """{"Server":["dead.test.local","slow.test.local","fast.test.local"]}""",
+            "",
+            JmConstants.API_DOMAIN_SERVER_SECRET,
+        )
+
+        val transport = object : JmHttpTransport {
+            val urls = mutableListOf<String>()
+            override suspend fun execute(request: JmHttpRequest): JmHttpResponse {
+                urls.add(request.url)
+                val ts = request.headers["tokenparam"]?.substringBefore(',').orEmpty()
+                return when {
+                    request.url in JmConstants.API_URL_DOMAIN_SERVER_LIST ->
+                        JmHttpResponse(200, request.url, encryptedDomainList.toByteArray(Charsets.UTF_8))
+
+                    request.url == "https://dead.test.local/setting" ->
+                        JmHttpResponse(500, request.url, "down".toByteArray(Charsets.UTF_8))
+
+                    request.url == "https://slow.test.local/setting" -> {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            Thread.sleep(80)
+                        }
+                        apiOkResponse(request.url, """{"img_host":"https://cdn-slow.test.local","jm3_version":"2.2.0"}""", ts)
+                    }
+
+                    request.url == "https://fast.test.local/setting" -> {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            Thread.sleep(5)
+                        }
+                        apiOkResponse(
+                            request.url,
+                            """{"img_host":"https://cdn-fast.test.local","jm3_version":"2.2.0"}""",
+                            ts,
+                            cookies = mapOf("AVS" to "fast_cookie"),
+                        )
+                    }
+
+                    request.url == "https://fast.test.local/hot_tags" ->
+                        apiOkResponse(request.url, """["tag1"]""", ts)
+
+                    else -> error("Unexpected URL: ${request.url}")
+                }
+            }
+        }
+
+        val client = JmApiClient(
+            config = JmClientConfig(
+                autoUpdateDomain = true,
+                autoSelectBestRoute = true,
+                requireCookies = true,
+                retryTimes = 2,
+            ),
+            transport = transport,
+        )
+
+        val tags = client.getHotTags()
+        assertEquals(listOf("tag1"), tags)
+        // Best route list should put fast first, slow second, dead last
+        assertEquals(listOf("fast.test.local", "slow.test.local", "dead.test.local"), client.getDomainList())
+        assertEquals("https://fast.test.local/hot_tags", transport.urls.last())
+        assertEquals(mapOf("AVS" to "fast_cookie"), client.getCookies())
+    }
 }
