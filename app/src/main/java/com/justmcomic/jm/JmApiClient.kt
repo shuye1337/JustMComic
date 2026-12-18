@@ -23,11 +23,13 @@ class JmApiClient(
     config: JmClientConfig = JmClientConfig(),
     transport: JmHttpTransport = OkHttpTransport(config = config),
     okHttpClient: OkHttpClient? = null,
+    reauthProvider: (suspend () -> Boolean)? = null,
 ) : AbstractJmClient(
     config = config,
     transport = if (okHttpClient != null) OkHttpTransport(okHttpClient, config) else transport,
     initialDomains = config.customDomains.ifEmpty { JmConstants.DEFAULT_DOMAIN_API_LIST.shuffled() },
     isApiClient = true,
+    reauthProvider = reauthProvider,
 ) {
     private val initMutex = Mutex()
     private val scrambleCache = ConcurrentHashMap<String, String>()
@@ -40,6 +42,15 @@ class JmApiClient(
 
     @Volatile
     private var cachedFixedAuth: Triple<Long, String, String>? = null
+
+    @Volatile
+    private var jwtToken: String? = config.initialJwtToken?.takeIf { it.isNotBlank() }
+
+    override fun getJwtToken(): String? = jwtToken
+
+    override fun setJwtToken(token: String?) {
+        jwtToken = token?.takeIf { it.isNotBlank() }
+    }
 
     override suspend fun ensureInitialized() {
         var settingAppliedFromProbe = false
@@ -99,7 +110,7 @@ class JmApiClient(
     private suspend fun probeApiDomainsInternal(): Pair<JmHttpResponse, JsonObject>? {
         val candidates = getDomainList()
         if (candidates.isEmpty()) return null
-        val (ts, headers) = buildHeadersAndTs(API_SETTING)
+        val (ts, headers) = buildHeadersAndTs(API_SETTING, includeAuth = false)
         val results = coroutineScope {
             candidates.map { domain ->
                 async {
@@ -111,7 +122,8 @@ class JmApiClient(
                                 url = url,
                                 method = JmHttpRequest.Method.GET,
                                 headers = headers,
-                                cookies = cookiesMap,
+                                // Probe anonymously so route latency checks never leak or disturb logged-in cookies.
+                                cookies = emptyMap(),
                             )
                         )
                         validateResponseForRetry(resp, isImage = false, ts = ts)
@@ -395,6 +407,7 @@ class JmApiClient(
         }
         val mergedCookies = reqCookies + resp.cookies + ("AVS" to avs)
         cookiesMap = mergedCookies
+        jwtToken = (dataObj["jwttoken"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
         currentUsername = username
         currentUserId = (dataObj["uid"] as? JsonPrimitive)?.contentOrNull
         return JmTextParser.parseApiLoginResult(username, dataObj, mergedCookies)
@@ -792,19 +805,26 @@ class JmApiClient(
         cookiesOverride: Map<String, String>? = null,
         retryTimesOverride: Int? = null,
     ): Pair<JmHttpResponse, JsonElement> {
-        val (ts, headers) = buildHeadersAndTs(path)
-        val resp = executeWithRetry(
-            urlOrPath = path,
-            method = method,
-            headers = headers,
-            queryParams = queryParams,
-            formBody = formBody,
-            cookiesOverride = cookiesOverride,
-            ts = ts,
-            retryTimesOverride = retryTimesOverride,
-        )
-        val decodedElem = decodeAndValidateApiResponse(resp, ts)
-        return resp to decodedElem
+        val executeOnce: suspend () -> Pair<JmHttpResponse, JsonElement> = {
+            val (ts, headers) = buildHeadersAndTs(path)
+            val resp = executeWithRetry(
+                urlOrPath = path,
+                method = method,
+                headers = headers,
+                queryParams = queryParams,
+                formBody = formBody,
+                cookiesOverride = cookiesOverride,
+                ts = ts,
+                retryTimesOverride = retryTimesOverride,
+            )
+            val decodedElem = decodeAndValidateApiResponse(resp, ts)
+            resp to decodedElem
+        }
+        return if (path == API_LOGIN || path == API_SETTING) {
+            executeOnce()
+        } else {
+            withSingleReauth(executeOnce)
+        }
     }
 
     private suspend fun requestApiObject(
@@ -885,7 +905,7 @@ class JmApiClient(
         }
     }
 
-    private fun buildHeadersAndTs(urlPath: String): Pair<String, Map<String, String>> {
+    private fun buildHeadersAndTs(urlPath: String, includeAuth: Boolean = true): Pair<String, Map<String, String>> {
         val cleanPath = urlPath.substringBefore('?').trimEnd('/')
         val (tsLong, token, tokenParam) = when {
             cleanPath == API_SCRAMBLE -> {
@@ -909,6 +929,9 @@ class JmApiClient(
         val headers = JmConstants.APP_HEADERS_TEMPLATE.toMutableMap()
         headers["token"] = token
         headers["tokenparam"] = tokenParam
+        if (includeAuth) {
+            jwtToken?.takeIf { it.isNotBlank() }?.let { headers["Authorization"] = "Bearer $it" }
+        }
         return tsLong.toString() to headers
     }
 

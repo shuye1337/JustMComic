@@ -78,7 +78,15 @@ data class UserSession(
     val albumFavorites: Int? = null,
     val albumFavoritesMax: Int? = null,
     val cookies: Map<String, String> = emptyMap(),
+    val jwtToken: String? = null,
+    val authUpdatedAtMillis: Long = 0L,
     val isExpired: Boolean = false,
+)
+
+@Serializable
+data class SavedCredentials(
+    val username: String,
+    val password: String,
 )
 
 @Serializable

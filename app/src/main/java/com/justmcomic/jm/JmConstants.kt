@@ -220,6 +220,9 @@ data class JmClientConfig(
     val customDomains: List<String> = emptyList(),
     val customImageDomains: List<String> = emptyList(),
     val initialCookies: Map<String, String> = emptyMap(),
+    val initialJwtToken: String? = null,
+    val initialUsername: String? = null,
+    val initialUserId: String? = null,
     val proxy: Proxy? = null,
     val language: String = "TW",
 ) {

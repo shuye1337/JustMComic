@@ -431,4 +431,173 @@ class JmClientBehaviorTest {
         assertEquals("https://fast.test.local/hot_tags", transport.urls.last())
         assertEquals(mapOf("AVS" to "fast_cookie"), client.getCookies())
     }
+
+    @Test
+    fun `JmApiClient parses jwttoken on login, sends Bearer Authorization, and restores from initialJwtToken`() = runTest {
+        val transport = FakeTransport { req ->
+            val ts = req.headers["tokenparam"]?.substringBefore(',').orEmpty()
+            when {
+                req.url.endsWith("/login") ->
+                    apiOkResponse(
+                        req.url,
+                        """{"uid":"10086","username":"alice","s":"avs_login","jwttoken":"jwt_abc_123","coin":50}""",
+                        ts,
+                    )
+                req.url.endsWith("/favorite") ->
+                    apiOkResponse(req.url, """{"list":[],"folder_list":[],"total":"0"}""", ts)
+                else -> error("Unexpected: ${req.url}")
+            }
+        }
+
+        val client = JmApiClient(
+            config = JmClientConfig(
+                autoUpdateDomain = false,
+                requireCookies = false,
+                customDomains = listOf("api1.test.local"),
+            ),
+            transport = transport,
+        )
+
+        val loginRes = client.login("alice", "secret")
+        assertEquals("jwt_abc_123", loginRes.jwtToken)
+        assertEquals("jwt_abc_123", client.getJwtToken())
+
+        client.favoriteFolder()
+        val favReq = transport.recordedRequests.last()
+        assertEquals("Bearer jwt_abc_123", favReq.headers["Authorization"])
+        assertEquals("avs_login", favReq.cookies["AVS"])
+
+        // Simulate app reopen with initialJwtToken + initialCookies
+        val reopenedClient = JmApiClient(
+            config = JmClientConfig(
+                autoUpdateDomain = false,
+                requireCookies = false,
+                customDomains = listOf("api1.test.local"),
+                initialCookies = mapOf("AVS" to "avs_login"),
+                initialJwtToken = "jwt_abc_123",
+            ),
+            transport = transport,
+        )
+        reopenedClient.favoriteFolder()
+        val reopenedFavReq = transport.recordedRequests.last()
+        assertEquals("Bearer jwt_abc_123", reopenedFavReq.headers["Authorization"])
+        assertEquals("avs_login", reopenedFavReq.cookies["AVS"])
+    }
+
+    @Test
+    fun `JmApiClient route probe does not leak logged-in AVS or Authorization to setting requests`() = runTest {
+        val transport = FakeTransport { req ->
+            val ts = req.headers["tokenparam"]?.substringBefore(',').orEmpty()
+            when {
+                req.url.endsWith("/setting") ->
+                    apiOkResponse(
+                        req.url,
+                        """{"img_host":"https://cdn.test.local","jm3_version":"2.2.0"}""",
+                        ts,
+                        cookies = mapOf("AVS" to "anon_from_setting"),
+                    )
+                req.url.endsWith("/favorite") ->
+                    apiOkResponse(req.url, """{"list":[],"folder_list":[],"total":"0"}""", ts)
+                else -> error("Unexpected: ${req.url}")
+            }
+        }
+
+        val client = JmApiClient(
+            config = JmClientConfig(
+                autoUpdateDomain = false,
+                autoSelectBestRoute = true,
+                requireCookies = true,
+                customDomains = listOf("api1.test.local", "api2.test.local"),
+                initialCookies = mapOf("AVS" to "logged_in_avs"),
+                initialJwtToken = "logged_in_jwt",
+            ),
+            transport = transport,
+        )
+
+        client.favoriteFolder()
+
+        val settingReqs = transport.recordedRequests.filter { it.url.endsWith("/setting") }
+        assertEquals(2, settingReqs.size)
+        settingReqs.forEach { req ->
+            assertTrue("Probe /setting should not send logged-in cookies", req.cookies.isEmpty())
+            assertTrue("Probe /setting should not send Authorization header", !req.headers.containsKey("Authorization"))
+        }
+        assertEquals(mapOf("AVS" to "logged_in_avs"), client.getCookies())
+        val favReq = transport.recordedRequests.last()
+        assertEquals("logged_in_avs", favReq.cookies["AVS"])
+        assertEquals("Bearer logged_in_jwt", favReq.headers["Authorization"])
+    }
+
+    @Test
+    fun `JmApiClient retries once after reauthProvider succeeds and stops if second attempt fails`() = runTest {
+        var favoriteCalls = 0
+        val transport = FakeTransport { req ->
+            val ts = req.headers["tokenparam"]?.substringBefore(',').orEmpty()
+            when {
+                req.url.endsWith("/favorite") -> {
+                    favoriteCalls++
+                    if (req.cookies["AVS"] == "refreshed_avs" && req.headers["Authorization"] == "Bearer refreshed_jwt") {
+                        apiOkResponse(req.url, """{"list":[],"folder_list":[],"total":"0"}""", ts)
+                    } else {
+                        val encrypted = JmCryptoTest.encryptForTest("""{"type":"auth_fail"}""", ts)
+                        JmHttpResponse(401, req.url, """{"code":401,"errorMsg":"请先登录","data":"$encrypted"}""".toByteArray(Charsets.UTF_8))
+                    }
+                }
+                else -> error("Unexpected: ${req.url}")
+            }
+        }
+
+        var reauthCalls = 0
+        lateinit var client: JmApiClient
+        client = JmApiClient(
+            config = JmClientConfig(
+                autoUpdateDomain = false,
+                requireCookies = false,
+                customDomains = listOf("api1.test.local"),
+                initialCookies = mapOf("AVS" to "stale_avs"),
+                initialJwtToken = "stale_jwt",
+            ),
+            transport = transport,
+            reauthProvider = {
+                reauthCalls++
+                client.setCookies(mapOf("AVS" to "refreshed_avs"))
+                client.setJwtToken("refreshed_jwt")
+                true
+            },
+        )
+
+        val page = client.favoriteFolder()
+        assertEquals(0, page.total)
+        assertEquals(1, reauthCalls)
+        assertEquals(2, favoriteCalls)
+
+        // If the server still rejects even after reauth, do NOT loop reauthProvider
+        val alwaysExpiredTransport = FakeTransport { req ->
+            val ts = req.headers["tokenparam"]?.substringBefore(',').orEmpty()
+            val encrypted = JmCryptoTest.encryptForTest("""{"type":"auth_fail"}""", ts)
+            JmHttpResponse(401, req.url, """{"code":401,"errorMsg":"请先登录","data":"$encrypted"}""".toByteArray(Charsets.UTF_8))
+        }
+        var alwaysReauthCalls = 0
+        val failingClient = JmApiClient(
+            config = JmClientConfig(
+                autoUpdateDomain = false,
+                requireCookies = false,
+                customDomains = listOf("api1.test.local"),
+                initialCookies = mapOf("AVS" to "stale"),
+            ),
+            transport = alwaysExpiredTransport,
+            reauthProvider = {
+                alwaysReauthCalls++
+                true
+            },
+        )
+        try {
+            failingClient.favoriteFolder()
+            fail("Expected JmAuthExpiredException")
+        } catch (_: JmAuthExpiredException) {
+            // expected
+        }
+        assertEquals(1, alwaysReauthCalls)
+        assertEquals(2, alwaysExpiredTransport.recordedRequests.size)
+    }
 }

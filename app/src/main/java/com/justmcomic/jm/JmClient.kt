@@ -27,6 +27,8 @@ interface JmClient {
     suspend fun selectBestRoutes(): List<RouteLatency> = emptyList()
     fun getCookies(): Map<String, String>
     fun setCookies(cookies: Map<String, String>)
+    fun getJwtToken(): String? = null
+    fun setJwtToken(token: String?) {}
     fun clearCache()
 
     // ==================== Comic Details & Media ====================
@@ -415,6 +417,7 @@ abstract class AbstractJmClient(
     protected val transport: JmHttpTransport,
     initialDomains: List<String>,
     protected val isApiClient: Boolean,
+    private val reauthProvider: (suspend () -> Boolean)? = null,
 ) : JmClient {
 
     private val domainLock = ReentrantLock()
@@ -432,10 +435,10 @@ abstract class AbstractJmClient(
     protected var cookiesMap: Map<String, String> = config.initialCookies.toMap()
 
     @Volatile
-    protected var currentUsername: String? = null
+    protected var currentUsername: String? = config.initialUsername?.takeIf { it.isNotBlank() }
 
     @Volatile
-    protected var currentUserId: String? = null
+    protected var currentUserId: String? = config.initialUserId?.takeIf { it.isNotBlank() }
 
     private val cache = ConcurrentHashMap<String, Any>()
 
@@ -515,6 +518,20 @@ abstract class AbstractJmClient(
 
     override fun clearCache() {
         cache.clear()
+    }
+
+    /**
+     * Executes [block] and, on [JmAuthExpiredException], asks [reauthProvider] to refresh
+     * session credentials once before retrying [block] a single time.
+     */
+    protected suspend fun <T> withSingleReauth(block: suspend () -> T): T {
+        return try {
+            block()
+        } catch (authError: JmAuthExpiredException) {
+            val refreshed = reauthProvider?.invoke() == true
+            if (!refreshed) throw authError
+            block()
+        }
     }
 
     protected suspend fun <T : Any> cached(key: String, loader: suspend () -> T): T {

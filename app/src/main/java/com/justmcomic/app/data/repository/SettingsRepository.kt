@@ -1,6 +1,7 @@
 package com.justmcomic.app.data.repository
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.justmcomic.app.data.model.AppSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -8,9 +9,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
-class SettingsRepository(context: Context) {
+class SettingsRepository(
+    private val prefs: SharedPreferences,
+) {
+    constructor(context: Context) : this(
+        prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+    )
 
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true

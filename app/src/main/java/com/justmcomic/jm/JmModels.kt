@@ -332,6 +332,7 @@ data class JmLoginResult(
     val albumFavorites: Int? = null,
     val albumFavoritesMax: Int? = null,
     val avs: String? = null,
+    val jwtToken: String? = null,
     val levelName: String? = null,
     val level: Int? = null,
     val nextLevelExp: Int? = null,

@@ -460,6 +460,7 @@ object JmTextParser {
         albumFavorites = data.intOrNull("album_favorites"),
         albumFavoritesMax = data.intOrNull("album_favorites_max"),
         avs = data.strOrNull("s"),
+        jwtToken = data.strOrNull("jwttoken")?.takeIf { it.isNotBlank() },
         levelName = data.strOrNull("level_name"),
         level = data.intOrNull("level"),
         nextLevelExp = data.intOrNull("nextLevelExp"),

@@ -20,11 +20,13 @@ class JmHtmlClient(
     config: JmClientConfig = JmClientConfig(),
     transport: JmHttpTransport = OkHttpTransport(config = config),
     okHttpClient: OkHttpClient? = null,
+    reauthProvider: (suspend () -> Boolean)? = null,
 ) : AbstractJmClient(
     config = config,
     transport = if (okHttpClient != null) OkHttpTransport(okHttpClient, config) else transport,
     initialDomains = config.customDomains,
     isApiClient = false,
+    reauthProvider = reauthProvider,
 ) {
     private val domainInitMutex = Mutex()
 
@@ -346,16 +348,18 @@ class JmHtmlClient(
         ensureInitialized()
         val user = resolveUsername(username, "favoriteFolder")
         val path = "/user/$user/favorite/albums"
-        val resp = getJmHtml(
-            path = path,
-            queryParams = mapOf(
-                "page" to page.toString(),
-                "o" to orderBy.value,
-                "folder" to folderId,
-            ),
-        )
-        raiseIfAuthExpired(resp, path)
-        return JmTextParser.parseHtmlFavoritePage(resp.bodyText, page)
+        return withSingleReauth {
+            val resp = getJmHtml(
+                path = path,
+                queryParams = mapOf(
+                    "page" to page.toString(),
+                    "o" to orderBy.value,
+                    "folder" to folderId,
+                ),
+            )
+            raiseIfAuthExpired(resp, path)
+            JmTextParser.parseHtmlFavoritePage(resp.bodyText, page)
+        }
     }
 
     override suspend fun addFavoriteAlbum(
@@ -366,12 +370,14 @@ class JmHtmlClient(
         ensureInitialized()
         val aid = JmTextParser.parseToJmId(albumId)
         val path = "/ajax/favorite_album"
-        val resp = executeWithRetry(
-            urlOrPath = path,
-            method = JmHttpRequest.Method.POST,
-            formBody = mapOf("album_id" to aid, "fid" to folderId),
-        )
-        checkAjaxFavoriteResp(resp, path, JmTextParser.HTML_AJAX_ADD_FAVORITE_AUTH_MSG)
+        withSingleReauth {
+            val resp = executeWithRetry(
+                urlOrPath = path,
+                method = JmHttpRequest.Method.POST,
+                formBody = mapOf("album_id" to aid, "fid" to folderId),
+            )
+            checkAjaxFavoriteResp(resp, path, JmTextParser.HTML_AJAX_ADD_FAVORITE_AUTH_MSG)
+        }
     }
 
     override suspend fun deleteFavoriteAlbum(
@@ -382,12 +388,14 @@ class JmHtmlClient(
         ensureInitialized()
         val aid = JmTextParser.parseToJmId(albumId)
         val path = "/ajax/delete_favorite_album"
-        val resp = executeWithRetry(
-            urlOrPath = path,
-            method = JmHttpRequest.Method.POST,
-            formBody = mapOf("album_id" to aid),
-        )
-        checkAjaxFavoriteResp(resp, path, JmTextParser.HTML_AJAX_DEL_FAVORITE_AUTH_MSG)
+        withSingleReauth {
+            val resp = executeWithRetry(
+                urlOrPath = path,
+                method = JmHttpRequest.Method.POST,
+                formBody = mapOf("album_id" to aid),
+            )
+            checkAjaxFavoriteResp(resp, path, JmTextParser.HTML_AJAX_DEL_FAVORITE_AUTH_MSG)
+        }
     }
 
     override suspend fun createFavoriteFolder(folderName: String, username: String) {
@@ -491,27 +499,29 @@ class JmHtmlClient(
             form["status"] = if (isSpoiler) "true" else "false"
         }
         val path = "/ajax/album_comment"
-        val resp = executeWithRetry(
-            urlOrPath = path,
-            method = JmHttpRequest.Method.POST,
-            formBody = form,
-            retryTimesOverride = 0,
-        )
-        raiseIfAuthExpired(resp, path)
-        requireHttpSuccess(resp)
-        val jsonObj = JmTextParser.tryParseJsonObject(resp.bodyText)
-        val errFlag = (jsonObj["err"] as? JsonPrimitive)?.contentOrNull
-        if (errFlag != "false") {
-            val msg = JmTextParser.parseAjaxAlertMsg((jsonObj["msg"] as? JsonPrimitive)?.contentOrNull)
-            if (JmTextParser.HTML_AJAX_COMMENT_AUTH_MSG in msg) {
-                throw JmAuthExpiredException(msg, resp.statusCode, resp.url)
+        return withSingleReauth {
+            val resp = executeWithRetry(
+                urlOrPath = path,
+                method = JmHttpRequest.Method.POST,
+                formBody = form,
+                retryTimesOverride = 0,
+            )
+            raiseIfAuthExpired(resp, path)
+            requireHttpSuccess(resp)
+            val jsonObj = JmTextParser.tryParseJsonObject(resp.bodyText)
+            val errFlag = (jsonObj["err"] as? JsonPrimitive)?.contentOrNull
+            if (errFlag != "false") {
+                val msg = JmTextParser.parseAjaxAlertMsg((jsonObj["msg"] as? JsonPrimitive)?.contentOrNull)
+                if (JmTextParser.HTML_AJAX_COMMENT_AUTH_MSG in msg) {
+                    throw JmAuthExpiredException(msg, resp.statusCode, resp.url)
+                }
+                throw JmResponseException(msg, resp.statusCode, resp.url)
             }
-            throw JmResponseException(msg, resp.statusCode, resp.url)
+            JmCommentSubmitResult(
+                cid = (jsonObj["cid"] as? JsonPrimitive)?.contentOrNull,
+                message = (jsonObj["msg"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+            )
         }
-        return JmCommentSubmitResult(
-            cid = (jsonObj["cid"] as? JsonPrimitive)?.contentOrNull,
-            message = (jsonObj["msg"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
-        )
     }
 
     override suspend fun getDaily(userId: String?, dailyId: String?): JmDailyInfo {
@@ -587,22 +597,24 @@ class JmHtmlClient(
         ensureInitialized()
         val user = resolveUsername(username, methodName)
         val path = "/user/$user/favorite/albums"
-        val resp = executeWithRetry(
-            urlOrPath = path,
-            method = JmHttpRequest.Method.POST,
-            formBody = formBody,
-            retryTimesOverride = retryTimesOverride,
-        )
-        raiseIfAuthExpired(resp, path)
-        if (resp.statusCode != 200) {
-            throw JmResponseException("收藏夹操作失败，状态码为${resp.statusCode}", resp.statusCode, resp.url)
-        }
-        val (errorMsg, hasSuccess) = JmTextParser.parseHtmlFavoriteToastr(resp.bodyText)
-        if (errorMsg != null) {
-            throw JmResponseException(errorMsg, resp.statusCode, resp.url)
-        }
-        if (!hasSuccess) {
-            throw JmResponseException("收藏夹操作失败（请检查参数是否合法，例如目标 folderId 不能为 0）", resp.statusCode, resp.url)
+        withSingleReauth {
+            val resp = executeWithRetry(
+                urlOrPath = path,
+                method = JmHttpRequest.Method.POST,
+                formBody = formBody,
+                retryTimesOverride = retryTimesOverride,
+            )
+            raiseIfAuthExpired(resp, path)
+            if (resp.statusCode != 200) {
+                throw JmResponseException("收藏夹操作失败，状态码为${resp.statusCode}", resp.statusCode, resp.url)
+            }
+            val (errorMsg, hasSuccess) = JmTextParser.parseHtmlFavoriteToastr(resp.bodyText)
+            if (errorMsg != null) {
+                throw JmResponseException(errorMsg, resp.statusCode, resp.url)
+            }
+            if (!hasSuccess) {
+                throw JmResponseException("收藏夹操作失败（请检查参数是否合法，例如目标 folderId 不能为 0）", resp.statusCode, resp.url)
+            }
         }
     }
 
