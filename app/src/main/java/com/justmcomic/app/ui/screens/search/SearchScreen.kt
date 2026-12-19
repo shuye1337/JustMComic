@@ -26,11 +26,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
@@ -265,40 +263,47 @@ fun SearchScreen(
                 )
             }
 
-            // Compact Comic / Novel mode switch
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            // Compact Comic / Novel mode switch (hidden while viewing search results)
+            val hideModeSwitch = showResults && !(isNovelMode && !isApiMode)
+            AnimatedVisibility(
+                visible = !hideModeSwitch,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
             ) {
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    SegmentedButton(
-                        selected = !isNovelMode,
-                        onClick = { viewModel.onModeChanged(SearchContentMode.COMIC) },
-                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                        icon = {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.MenuBook,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                        label = { Text("本子") },
-                    )
-                    SegmentedButton(
-                        selected = isNovelMode,
-                        onClick = { viewModel.onModeChanged(SearchContentMode.NOVEL) },
-                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                        icon = {
-                            Icon(
-                                imageVector = Icons.Rounded.AutoStories,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                        label = { Text("小说") },
-                    )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = !isNovelMode,
+                            onClick = { viewModel.onModeChanged(SearchContentMode.COMIC) },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            label = { Text("本子") },
+                        )
+                        SegmentedButton(
+                            selected = isNovelMode,
+                            onClick = { viewModel.onModeChanged(SearchContentMode.NOVEL) },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            icon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoStories,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            label = { Text("小说") },
+                        )
+                    }
                 }
             }
 
@@ -397,7 +402,7 @@ fun SearchScreen(
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(top = 10.dp, end = 10.dp)
-                .height(104.dp)
+                .height(92.dp)
                 .width(48.dp),
             contentAlignment = Alignment.TopCenter,
         ) {
@@ -870,6 +875,8 @@ private fun SearchFilterDropdownMenu(
         }
     }
 
+    // Material 3 DropdownMenu already wraps its content in a vertically scrolling Column,
+    // so the inner Column must NOT add another verticalScroll modifier (infinity constraint crash).
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismissRequest,
@@ -882,7 +889,6 @@ private fun SearchFilterDropdownMenu(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {

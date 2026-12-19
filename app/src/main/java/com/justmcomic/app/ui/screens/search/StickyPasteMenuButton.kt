@@ -2,12 +2,13 @@ package com.justmcomic.app.ui.screens.search
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,19 +41,24 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,17 +72,20 @@ import com.justmcomic.app.ui.common.ClipboardExplosionResult
 import com.justmcomic.app.ui.common.ClipboardExplosionSegment
 import com.justmcomic.app.ui.common.ClipboardNumberExtractor
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * Circular filter-menu button with a smaller gooey/metaball paste button that springs out below it
- * when the clipboard contains recognizable digits. The parent circle deliberately stays rigid
- * (no jelly squash/stretch).
+ * Circular filter-menu button with a smaller paste button tucked right underneath it.
+ * While visible, the two circles stay continuously connected by a lightweight metaball bridge.
+ * Reads animation state only in layout/draw/layer phases to avoid per-frame recomposition.
+ * The parent circle stays rigid (no jelly squash/stretch).
  */
 @Composable
 fun StickyPasteMenuButton(
@@ -87,36 +96,35 @@ fun StickyPasteMenuButton(
     onPasteClick: () -> Unit,
     modifier: Modifier = Modifier,
     parentSize: Dp = 44.dp,
-    childSize: Dp = 34.dp,
-    restGap: Dp = 10.dp,
+    childSize: Dp = 32.dp,
+    restGap: Dp = 4.dp,
     menuContent: @Composable () -> Unit,
 ) {
     val density = LocalDensity.current
     val parentRadiusPx = with(density) { (parentSize / 2).toPx() }
     val childRadiusPx = with(density) { (childSize / 2).toPx() }
     val restDistancePx = with(density) { (parentSize / 2 + childSize / 2 + restGap).toPx() }
-    val snapDistancePx = with(density) { (parentSize / 2 + childSize / 2 + restGap + 6.dp).toPx() }
+    val maxStretchPx = with(density) { (parentSize / 2 + childSize / 2 + restGap + 12.dp).toPx() }
 
     val popProgress = remember { Animatable(if (showPasteButton) 1f else 0f) }
-    var hasSnappedOut by remember { mutableStateOf(showPasteButton) }
+    val isChildInteractive by remember { derivedStateOf { popProgress.value > 0.3f } }
+    // Reused across animation frames for zero Path allocations.
+    val bridgePath = remember { Path() }
 
     LaunchedEffect(showPasteButton) {
         if (showPasteButton) {
-            hasSnappedOut = false
             popProgress.animateTo(
                 targetValue = 1f,
                 animationSpec = spring(
-                    dampingRatio = 0.56f,
-                    stiffness = 220f,
+                    dampingRatio = 0.58f,
+                    stiffness = 260f,
                     visibilityThreshold = 0.002f,
                 ),
             )
-            hasSnappedOut = true
         } else {
-            hasSnappedOut = false
             popProgress.animateTo(
                 targetValue = 0f,
-                animationSpec = tween(durationMillis = 240),
+                animationSpec = tween(durationMillis = 200),
             )
         }
     }
@@ -142,44 +150,41 @@ fun StickyPasteMenuButton(
     val badgeBg = MaterialTheme.colorScheme.tertiary
     val badgeFg = MaterialTheme.colorScheme.onTertiary
 
-    val progress = popProgress.value
-    val clamped = progress.coerceIn(0f, 1f)
-    val childOffsetYPx = restDistancePx * progress
-    val currentChildRadiusPx = childRadiusPx * (0.45f + 0.55f * clamped)
-
-    // Root bounds encompass both parent and resting child circle so Compose hit-testing never clips the child.
-    val totalHeight = parentSize + restGap + childSize + 12.dp
+    // Bounds cover both parent and resting child circle so touch hit-testing never clips the child.
+    val totalHeight = parentSize + restGap + childSize + 10.dp
     Box(
         modifier = modifier
             .width(parentSize)
             .height(totalHeight),
         contentAlignment = Alignment.TopCenter,
     ) {
-        // Metaball canvas drawn strictly behind icons; covers parent + child travel area cleanly.
+        // Draw-phase only: zero recompositions during animation and zero work when settled.
         Canvas(
             modifier = Modifier
                 .width(parentSize)
                 .height(totalHeight),
         ) {
+            val progress = popProgress.value
             val cx = size.width / 2f
             val cy1 = parentRadiusPx
-            val cy2 = cy1 + childOffsetYPx
 
-            // Child circle + sticky Bezier bridge only while popping/visible.
             if (progress > 0.01f) {
-                val dist = (cy2 - cy1).coerceAtLeast(0f)
-                val shouldDrawBridge = !hasSnappedOut && dist <= snapDistancePx
-                if (shouldDrawBridge) {
-                    val bridgePath = buildMetaballBridgePath(
-                        c1 = Offset(cx, cy1),
-                        r1 = parentRadiusPx,
-                        c2 = Offset(cx, cy2),
-                        r2 = currentChildRadiusPx,
-                        maxDistance = snapDistancePx,
-                    )
-                    if (bridgePath != null) {
-                        drawPath(path = bridgePath, color = containerColor)
-                    }
+                val clamped = progress.coerceIn(0f, 1f)
+                val cy2 = cy1 + restDistancePx * progress
+                val currentChildRadiusPx = childRadiusPx * (0.48f + 0.52f * clamped)
+
+                val hasBridge = fillMetaballBridgePath(
+                    outPath = bridgePath,
+                    c1x = cx,
+                    c1y = cy1,
+                    r1 = parentRadiusPx,
+                    c2x = cx,
+                    c2y = cy2,
+                    r2 = currentChildRadiusPx,
+                    maxDistance = maxStretchPx,
+                )
+                if (hasBridge) {
+                    drawPath(path = bridgePath, color = containerColor)
                 }
                 drawCircle(
                     color = containerColor,
@@ -196,20 +201,24 @@ fun StickyPasteMenuButton(
             )
         }
 
-        // Interactive paste child button below the parent.
-        if (progress > 0.25f) {
+        // Interactive paste child button below the parent (layout/layer-phase only).
+        if (isChildInteractive) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .offset {
-                        IntOffset(
-                            x = 0,
-                            y = (parentRadiusPx + childOffsetYPx - childRadiusPx).roundToInt(),
-                        )
+                        val y = parentRadiusPx + restDistancePx * popProgress.value - childRadiusPx
+                        IntOffset(x = 0, y = y.roundToInt())
                     }
                     .size(childSize)
-                    .scale(0.6f + 0.4f * clamped)
-                    .alpha(((progress - 0.15f) / 0.55f).coerceIn(0f, 1f))
+                    .graphicsLayer {
+                        val p = popProgress.value
+                        val clamped = p.coerceIn(0f, 1f)
+                        val s = 0.65f + 0.35f * clamped
+                        scaleX = s
+                        scaleY = s
+                        alpha = ((p - 0.15f) / 0.55f).coerceIn(0f, 1f)
+                    }
                     .clip(CircleShape)
                     .clickable(
                         role = Role.Button,
@@ -223,7 +232,7 @@ fun StickyPasteMenuButton(
                     imageVector = Icons.Rounded.ContentPaste,
                     contentDescription = "从剪贴板发车",
                     tint = contentColor,
-                    modifier = Modifier.size(18.dp),
+                    modifier = Modifier.size(17.dp),
                 )
             }
         }
@@ -285,21 +294,24 @@ fun StickyPasteMenuButton(
 }
 
 /**
- * Classic Hiroyuki Sato 2D metaball connector bridge between two circles.
- * Returns null when circles are fully nested or beyond [maxDistance].
+ * Populates [outPath] with a Hiroyuki Sato 2D metaball bridge connecting two vertically aligned
+ * circles. Returns false when circles are completely nested.
  */
-private fun buildMetaballBridgePath(
-    c1: Offset,
+private fun fillMetaballBridgePath(
+    outPath: Path,
+    c1x: Float,
+    c1y: Float,
     r1: Float,
-    c2: Offset,
+    c2x: Float,
+    c2y: Float,
     r2: Float,
     maxDistance: Float,
-    v: Float = 0.5f,
-    handleLenRate: Float = 2.0f,
-): Path? {
-    val d = hypot(c2.x - c1.x, c2.y - c1.y)
-    if (d <= kotlin.math.abs(r1 - r2) + 0.5f || d > maxDistance || r1 <= 0f || r2 <= 0f) {
-        return null
+    v: Float = 0.52f,
+    handleLenRate: Float = 2.15f,
+): Boolean {
+    val d = hypot(c2x - c1x, c2y - c1y)
+    if (d <= abs(r1 - r2) + 0.5f || r1 <= 0f || r2 <= 0f) {
+        return false
     }
 
     val halfPi = (PI / 2.0).toFloat()
@@ -313,7 +325,6 @@ private fun buildMetaballBridgePath(
         u2 = 0f
     }
 
-    // Center-to-center angle is straight down (+pi/2).
     val angleBetweenCenters = halfPi
     val maxSpread = acos(((r1 - r2) / d).coerceIn(-1f, 1f))
     val angle1a = angleBetweenCenters + u1 + (maxSpread - u1) * v
@@ -321,43 +332,47 @@ private fun buildMetaballBridgePath(
     val angle2a = angleBetweenCenters + PI.toFloat() - u2 - (PI.toFloat() - u2 - maxSpread) * v
     val angle2b = angleBetweenCenters - PI.toFloat() + u2 + (PI.toFloat() - u2 - maxSpread) * v
 
-    val p1a = pointOnCircle(c1, angle1a, r1)
-    val p1b = pointOnCircle(c1, angle1b, r1)
-    val p2a = pointOnCircle(c2, angle2a, r2)
-    val p2b = pointOnCircle(c2, angle2b, r2)
+    val p1ax = c1x + cos(angle1a) * r1
+    val p1ay = c1y + sin(angle1a) * r1
+    val p1bx = c1x + cos(angle1b) * r1
+    val p1by = c1y + sin(angle1b) * r1
+    val p2ax = c2x + cos(angle2a) * r2
+    val p2ay = c2y + sin(angle2a) * r2
+    val p2bx = c2x + cos(angle2b) * r2
+    val p2by = c2y + sin(angle2b) * r2
 
     val totalRadius = r1 + r2
-    val stretchFade = (1f - ((d - totalRadius).coerceAtLeast(0f) / (maxDistance - totalRadius).coerceAtLeast(1f)))
-        .coerceIn(0.25f, 1f)
-    val d2Base = min(v * handleLenRate, hypot(p1a.x - p2a.x, p1a.y - p2a.y) / totalRadius)
-    val d2 = d2Base * min(1f, d * 2f / totalRadius) * stretchFade
+    val stretchSpan = (maxDistance - totalRadius).coerceAtLeast(1f)
+    val stretchFactor = (1f - ((d - totalRadius).coerceAtLeast(0f) / stretchSpan) * 0.45f)
+        .coerceIn(0.45f, 1f)
+    val d2Base = min(v * handleLenRate, hypot(p1ax - p2ax, p1ay - p2ay) / totalRadius)
+    val d2 = d2Base * min(1f, d * 2f / totalRadius) * stretchFactor
 
     val h1 = r1 * d2
     val h2 = r2 * d2
 
-    val cp1a = pointOnCircle(p1a, angle1a - halfPi, h1)
-    val cp2a = pointOnCircle(p2a, angle2a + halfPi, h2)
-    val cp2b = pointOnCircle(p2b, angle2b - halfPi, h2)
-    val cp1b = pointOnCircle(p1b, angle1b + halfPi, h1)
+    val cp1ax = p1ax + cos(angle1a - halfPi) * h1
+    val cp1ay = p1ay + sin(angle1a - halfPi) * h1
+    val cp2ax = p2ax + cos(angle2a + halfPi) * h2
+    val cp2ay = p2ay + sin(angle2a + halfPi) * h2
+    val cp2bx = p2bx + cos(angle2b - halfPi) * h2
+    val cp2by = p2by + sin(angle2b - halfPi) * h2
+    val cp1bx = p1bx + cos(angle1b + halfPi) * h1
+    val cp1by = p1by + sin(angle1b + halfPi) * h1
 
-    return Path().apply {
-        moveTo(p1a.x, p1a.y)
-        cubicTo(cp1a.x, cp1a.y, cp2a.x, cp2a.y, p2a.x, p2a.y)
-        lineTo(p2b.x, p2b.y)
-        cubicTo(cp2b.x, cp2b.y, cp1b.x, cp1b.y, p1b.x, p1b.y)
-        close()
-    }
+    outPath.reset()
+    outPath.moveTo(p1ax, p1ay)
+    outPath.cubicTo(cp1ax, cp1ay, cp2ax, cp2ay, p2ax, p2ay)
+    outPath.lineTo(p2bx, p2by)
+    outPath.cubicTo(cp2bx, cp2by, cp1bx, cp1by, p1bx, p1by)
+    outPath.close()
+    return true
 }
-
-private fun pointOnCircle(center: Offset, radians: Float, radius: Float): Offset =
-    Offset(
-        x = center.x + cos(radians) * radius,
-        y = center.y + sin(radians) * radius,
-    )
 
 /**
  * Smartisan Big Bang-inspired dialog highlighting every recognizable digit in the clipboard
  * (0-9, full-width digits, lower/upper-case Chinese numerals, and ①-⑨/⓪).
+ * Supports both single tap toggling and continuous swipe/drag range selection across digit chips.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -369,8 +384,31 @@ fun ClipboardBigBangDialog(
     var selectedIds by remember(explosion.sourceText) {
         mutableStateOf(explosion.defaultSelectedIds)
     }
+    val currentSelectedIds by rememberUpdatedState(selectedIds)
     val assembled = remember(explosion, selectedIds) {
         explosion.assembleDigits(selectedIds)
+    }
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val hitSlopPx = with(density) { 4.dp.toPx() }
+    val chipCoords = remember(explosion.sourceText) { HashMap<Int, LayoutCoordinates>() }
+    var containerCoords by remember(explosion.sourceText) { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun findDigitAt(position: Offset): Int? {
+        val root = containerCoords ?: return null
+        if (!root.isAttached) return null
+        for ((id, coords) in chipCoords) {
+            if (!coords.isAttached) continue
+            val rect = root.localBoundingBoxOf(coords, clipBounds = false)
+            if (position.x >= rect.left - hitSlopPx &&
+                position.x <= rect.right + hitSlopPx &&
+                position.y >= rect.top - hitSlopPx &&
+                position.y <= rect.bottom + hitSlopPx
+            ) {
+                return id
+            }
+        }
+        return null
     }
 
     Dialog(
@@ -396,7 +434,7 @@ fun ClipboardBigBangDialog(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "点选数字拼出本子车号，默认选中前 ${ClipboardNumberExtractor.DEFAULT_SELECTION_LIMIT} 位",
+                        text = "点选或滑动数字拼出本子车号，默认选中前 ${ClipboardNumberExtractor.DEFAULT_SELECTION_LIMIT} 位",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -458,7 +496,8 @@ fun ClipboardBigBangDialog(
                     }
                 }
 
-                // Exploded tokens area
+                // Exploded tokens area: starting touch on a digit performs tap/swipe selection;
+                // starting touch on empty/text area scrolls normally if content overflows.
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -470,6 +509,45 @@ fun ClipboardBigBangDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .verticalScroll(rememberScrollState())
+                            .onGloballyPositioned { coords -> containerCoords = coords }
+                            .pointerInput(explosion.sourceText) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val anchorId = findDigitAt(down.position) ?: return@awaitEachGesture
+
+                                    val snapshot = currentSelectedIds
+                                    val selectMode = anchorId !in snapshot
+                                    var lastHitId = anchorId
+
+                                    fun applyRange(targetId: Int) {
+                                        val start = min(anchorId, targetId)
+                                        val end = max(anchorId, targetId)
+                                        val range = start..end
+                                        selectedIds = if (selectMode) {
+                                            snapshot + range
+                                        } else {
+                                            snapshot - range
+                                        }
+                                    }
+
+                                    down.consume()
+                                    applyRange(anchorId)
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val active = event.changes.firstOrNull { it.pressed }
+                                            ?: break
+                                        active.consume()
+                                        val hitId = findDigitAt(active.position)
+                                        if (hitId != null && hitId != lastHitId) {
+                                            lastHitId = hitId
+                                            applyRange(hitId)
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    }
+                                }
+                            }
                             .padding(12.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -511,15 +589,9 @@ fun ClipboardBigBangDialog(
                                         color = bgColor,
                                         contentColor = fgColor,
                                         tonalElevation = if (isSelected) 2.dp else 0.dp,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable {
-                                                selectedIds = if (isSelected) {
-                                                    selectedIds - token.id
-                                                } else {
-                                                    selectedIds + token.id
-                                                }
-                                            },
+                                        modifier = Modifier.onGloballyPositioned { coords ->
+                                            chipCoords[token.id] = coords
+                                        },
                                     ) {
                                         Column(
                                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
