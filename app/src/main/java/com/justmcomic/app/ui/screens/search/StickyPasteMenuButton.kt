@@ -1,5 +1,12 @@
 package com.justmcomic.app.ui.screens.search
 
+import android.content.Context
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.view.HapticFeedbackConstants
+import android.view.View
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
@@ -53,12 +60,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -388,7 +395,8 @@ fun ClipboardBigBangDialog(
     val assembled = remember(explosion, selectedIds) {
         explosion.assembleDigits(selectedIds)
     }
-    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val view = LocalView.current
     val density = LocalDensity.current
     val hitSlopPx = with(density) { 4.dp.toPx() }
     val chipCoords = remember(explosion.sourceText) { HashMap<Int, LayoutCoordinates>() }
@@ -434,7 +442,7 @@ fun ClipboardBigBangDialog(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "点选或滑动数字拼出本子车号，默认选中前 ${ClipboardNumberExtractor.DEFAULT_SELECTION_LIMIT} 位",
+                        text = "点选或滑动数字拼出本子车号，默认选前 ${ClipboardNumberExtractor.DEFAULT_SELECTION_LIMIT} 位 0-9 数字",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -532,7 +540,7 @@ fun ClipboardBigBangDialog(
 
                                     down.consume()
                                     applyRange(anchorId)
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    performSelectionVibration(context, view, strong = true)
 
                                     while (true) {
                                         val event = awaitPointerEvent()
@@ -543,7 +551,7 @@ fun ClipboardBigBangDialog(
                                         if (hitId != null && hitId != lastHitId) {
                                             lastHitId = hitId
                                             applyRange(hitId)
-                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            performSelectionVibration(context, view, strong = false)
                                         }
                                     }
                                 }
@@ -669,6 +677,43 @@ private fun QuickSelectPill(
             text = label,
             style = MaterialTheme.typography.labelSmall,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+private fun performSelectionVibration(
+    context: Context,
+    view: View,
+    strong: Boolean,
+) {
+    val vibrated = runCatching {
+        val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+        if (vibrator != null && vibrator.hasVibrator()) {
+            val effect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                VibrationEffect.createPredefined(
+                    if (strong) VibrationEffect.EFFECT_CLICK else VibrationEffect.EFFECT_TICK
+                )
+            } else {
+                VibrationEffect.createOneShot(
+                    if (strong) 18L else 12L,
+                    if (strong) 140 else 95,
+                )
+            }
+            vibrator.vibrate(effect)
+            true
+        } else {
+            false
+        }
+    }.getOrDefault(false)
+
+    if (!vibrated) {
+        view.performHapticFeedback(
+            if (strong) HapticFeedbackConstants.KEYBOARD_TAP else HapticFeedbackConstants.CLOCK_TICK
         )
     }
 }

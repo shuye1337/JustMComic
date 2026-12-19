@@ -124,6 +124,7 @@ object ClipboardNumberExtractor {
         flushText()
 
         val defaultSelected = digits
+            .filter { it.rawChar in '0'..'9' }
             .take(DEFAULT_SELECTION_LIMIT)
             .mapTo(LinkedHashSet()) { it.id }
 

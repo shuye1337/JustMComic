@@ -26,23 +26,28 @@ class ClipboardNumberExtractorTest {
     }
 
     @Test
-    fun `extract normalizes mixed numeral systems and defaults to first six digits`() {
+    fun `extract normalizes mixed numeral systems and defaults only to first six ascii digits`() {
         val sample = "拿去吧：四二⑦肆一三，备用9８〇"
         val result = ClipboardNumberExtractor.extract(sample)
 
         assertTrue(result.hasDigits)
         assertEquals(9, result.digits.size)
         assertEquals("427413980", result.digits.joinToString("") { it.digit.toString() })
-        assertEquals("427413", result.assembleDigits(result.defaultSelectedIds))
+        // Only ASCII 0-9 are selected by default.
+        assertEquals("9", result.assembleDigits(result.defaultSelectedIds))
         assertTrue(result.segments.any { it is ClipboardExplosionSegment.Text })
         assertEquals(9, result.segments.count { it is ClipboardExplosionSegment.Digit })
+
+        val mixedWithAscii = ClipboardNumberExtractor.extract("①二三42741398")
+        assertEquals("12342741398", mixedWithAscii.digits.joinToString("") { it.digit.toString() })
+        assertEquals("427413", mixedWithAscii.assembleDigits(mixedWithAscii.defaultSelectedIds))
     }
 
     @Test
     fun `extract supports traditional uppercase numerals and circled zero`() {
         val result = ClipboardNumberExtractor.extract("貳參陸兩⓪①⑨")
         assertEquals("2362019", result.digits.joinToString("") { it.digit.toString() })
-        assertEquals("236201", result.assembleDigits(result.defaultSelectedIds))
+        assertEquals("", result.assembleDigits(result.defaultSelectedIds))
     }
 
     @Test
