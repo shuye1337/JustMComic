@@ -835,4 +835,158 @@ class JmClientBehaviorTest {
             }
         }
     }
+
+    @Test
+    fun `BALANCED_HEDGED races secondary domain after delay while fast primary and POST do not hedge`() = runTest {
+        val requests = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val primaryCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val slowTransport = object : JmHttpTransport {
+            override suspend fun execute(request: JmHttpRequest): JmHttpResponse {
+                requests.add(request.url)
+                val ts = request.headers["tokenparam"]?.substringBefore(',').orEmpty()
+                return when {
+                    request.url.startsWith("https://slow.test.local/hot_tags") -> {
+                        try {
+                            kotlinx.coroutines.delay(5_000)
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            primaryCancelled.set(true)
+                            throw ce
+                        }
+                        apiOkResponse(request.url, """["slow"]""", ts)
+                    }
+                    request.url.startsWith("https://fast.test.local/hot_tags") -> {
+                        kotlinx.coroutines.delay(50)
+                        apiOkResponse(request.url, """["fast"]""", ts)
+                    }
+                    request.url.endsWith("/like") -> {
+                        kotlinx.coroutines.delay(2_000)
+                        apiOkResponse(request.url, """{"status":"success","msg":"ok"}""", ts)
+                    }
+                    else -> error("Unexpected: ${request.url}")
+                }
+            }
+        }
+
+        val hedgedClient = JmApiClient(
+            config = JmClientConfig(
+                autoUpdateDomain = false,
+                requireCookies = false,
+                customDomains = listOf("slow.test.local", "fast.test.local"),
+                dispatchMode = JmDispatchMode.BALANCED_HEDGED,
+                hedgeApiDelayMs = 200L,
+                maxHedgesPerRequest = 1,
+                retryTimes = 2,
+            ),
+            transport = slowTransport,
+        )
+
+        val tags = hedgedClient.getHotTags()
+        assertEquals(listOf("fast"), tags)
+        assertTrue("Expected slow primary request to be cancelled", primaryCancelled.get())
+        assertEquals(2, requests.size)
+
+        // Non-idempotent POST must never hedge even after hedgeApiDelayMs
+        requests.clear()
+        val like = hedgedClient.likeAlbum("12345")
+        assertTrue(like.success)
+        assertEquals(1, requests.size)
+
+        // LEGACY_SEQUENTIAL must not hedge a slow primary node
+        requests.clear()
+        primaryCancelled.set(false)
+        val seqClient = JmApiClient(
+            config = JmClientConfig(
+                autoUpdateDomain = false,
+                requireCookies = false,
+                customDomains = listOf("slow.test.local", "fast.test.local"),
+                dispatchMode = JmDispatchMode.LEGACY_SEQUENTIAL,
+                hedgeApiDelayMs = 200L,
+                retryTimes = 2,
+            ),
+            transport = slowTransport,
+        )
+        assertEquals(listOf("slow"), seqClient.getHotTags())
+        assertEquals(1, requests.size)
+    }
+
+    @Test
+    fun `JmApiClient getPhotoDetail launches chapter and scramble requests concurrently`() = runTest {
+        val chapterStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val scrambleStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val transport = object : JmHttpTransport {
+            override suspend fun execute(request: JmHttpRequest): JmHttpResponse {
+                val ts = request.headers["tokenparam"]?.substringBefore(',').orEmpty()
+                return when {
+                    request.url.endsWith("/chapter") -> {
+                        chapterStarted.complete(Unit)
+                        // Wait until scramble request has also started; would deadlock if sequential!
+                        scrambleStarted.await()
+                        apiOkResponse(
+                            request.url,
+                            """{"id":450001,"series":[],"tags":"中文","name":"ch1","images":["00001.webp"],"series_id":"450000"}""",
+                            ts,
+                        )
+                    }
+                    request.url.endsWith("/chapter_view_template") -> {
+                        scrambleStarted.complete(Unit)
+                        chapterStarted.await()
+                        JmHttpResponse(200, request.url, "<script>var scramble_id = 268850;</script>".toByteArray())
+                    }
+                    else -> error("Unexpected: ${request.url}")
+                }
+            }
+        }
+        val client = JmApiClient(
+            config = JmClientConfig(
+                autoUpdateDomain = false,
+                requireCookies = false,
+                customDomains = listOf("api1.test.local"),
+            ),
+            transport = transport,
+        )
+        val photo = client.getPhotoDetail("450001", fetchAlbum = false, fetchScrambleId = true)
+        assertEquals("268850", photo.scrambleId)
+        assertEquals(1, photo.imageCount)
+    }
+
+    @Test
+    fun `HTML image request uses image headers and non-image 200 payload triggers CDN failover`() = runTest {
+        val seenHeaders = mutableListOf<Map<String, String>>()
+        val transport = FakeTransport { req ->
+            seenHeaders.add(req.headers)
+            when {
+                "cdn-bad.test.local" in req.url ->
+                    JmHttpResponse(
+                        statusCode = 200,
+                        url = req.url,
+                        bodyBytes = "<html>blocked</html>".toByteArray(Charsets.UTF_8),
+                        headers = mapOf("Content-Type" to listOf("text/html; charset=utf-8")),
+                    )
+                "cdn-good.test.local" in req.url ->
+                    JmHttpResponse(
+                        statusCode = 200,
+                        url = req.url,
+                        bodyBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()),
+                        headers = mapOf("Content-Type" to listOf("image/jpeg")),
+                    )
+                else -> error("Unexpected: ${req.url}")
+            }
+        }
+        val client = JmHtmlClient(
+            config = JmClientConfig(
+                customDomains = listOf("web1.test.local"),
+                customImageDomains = listOf("cdn-bad.test.local", "cdn-good.test.local"),
+                imageTopK = 1,
+                retryTimes = 2,
+            ),
+            transport = transport,
+        )
+        val bytes = client.fetchImageBytes("https://cdn-bad.test.local/media/photos/1/00001.jpg")
+        assertEquals(3, bytes.size)
+        val imgHeaders = seenHeaders.first()
+        assertEquals("image", imgHeaders["sec-fetch-dest"])
+        assertEquals("no-cors", imgHeaders["sec-fetch-mode"])
+        assertTrue(!imgHeaders.containsKey("cache-control"))
+        assertTrue(!imgHeaders.containsKey("pragma"))
+    }
 }

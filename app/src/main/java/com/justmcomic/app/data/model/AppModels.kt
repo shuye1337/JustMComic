@@ -32,6 +32,12 @@ enum class ProxyType {
 }
 
 @Serializable
+enum class NetworkDispatchMode {
+    BALANCED_HEDGED,
+    LEGACY_SEQUENTIAL,
+}
+
+@Serializable
 data class AppSettings(
     val clientMode: ClientProtocolMode = ClientProtocolMode.API,
     val customDomains: List<String> = emptyList(),
@@ -50,6 +56,7 @@ data class AppSettings(
     val webtoonPageSpacingDp: Int = 0,
     val showReaderStatusHud: Boolean = true,
     val readerBrightness: Float = -1f,
+    val networkDispatchMode: NetworkDispatchMode = NetworkDispatchMode.BALANCED_HEDGED,
 ) {
     fun toJavaProxy(): Proxy? {
         if (proxyType == ProxyType.DIRECT) return null

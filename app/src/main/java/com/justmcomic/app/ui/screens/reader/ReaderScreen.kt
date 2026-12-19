@@ -245,7 +245,7 @@ fun ReaderScreen(
             state.error != null -> {
                 ExpressiveErrorView(
                     error = state.error!!,
-                    onRetry = { viewModel.loadChapter(state.photoId, state.currentPage) },
+                    onRetry = { viewModel.loadChapter(state.photoId, state.currentPage, forceRefresh = true) },
                     onLoginClick = onOpenLogin,
                     onNetworkSettingsClick = onOpenNetworkSettings,
                 )

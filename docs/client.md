@@ -22,10 +22,21 @@
 ```kotlin
 data class JmClientConfig(
     val retryTimes: Int = 5,                      // 单次请求最大重试次数（总尝试 1 + retryTimes）
-    val timeoutSeconds: Long = 30L,               // OkHttp 连接/读写超时（秒）
-    val enableCache: Boolean = false,             // 是否开启客户端级内存缓存（详情/搜索/首页）
+    val timeoutSeconds: Long = 30L,               // 兼容字段
+    val connectTimeoutSeconds: Long = 8L,         // 连接超时（秒）
+    val probeTimeoutSeconds: Long = 5L,           // 域名发现与探测读超时（秒，总超时 +1s）
+    val apiReadTimeoutSeconds: Long = 15L,        // 主站 API 读超时（秒）
+    val imageReadTimeoutSeconds: Long = 25L,      // 图床 CDN 读超时（秒）
+    val dispatchMode: JmDispatchMode = JmDispatchMode.LEGACY_SEQUENTIAL, // 调度策略：纯库默认顺序，App 默认 BALANCED_HEDGED
+    val hedgeApiDelayMs: Long = 1500L,            // 平衡竞速模式 API 对冲阈值（毫秒）
+    val hedgeImageDelayMs: Long = 3000L,          // 平衡竞速模式图片对冲阈值（毫秒）
+    val maxHedgesPerRequest: Int = 1,             // 单请求最大对冲次数
+    val imageTopK: Int = 3,                       // 图床 Top-K 健康节点轮询数量
+    val cacheMaxEntries: Int = 200,               // LRU 接口响应缓存条目上限
+    val enableCache: Boolean = false,             // 是否开启分级 TTL 内存缓存（详情 10m / 列表 5m / 搜索 3m）
     val useFixedTimestamp: Boolean = true,        // 移动端接口是否复用固定签名时间戳
     val autoUpdateDomain: Boolean = true,         // 是否自动更新 API 域名与 img_host
+    val autoSelectBestRoute: Boolean = false,     // 是否自动探测并选优路由
     val requireCookies: Boolean = true,           // 移动端未登录时是否自动请求 /setting 获取匿名 Cookie
     val useNewerAppVersion: Boolean = true,       // /setting 返回更高版本号时是否自动升级请求头版本
     val customDomains: List<String> = emptyList(),// 自定义主站域名列表（非空时跳过自动发现）
@@ -38,14 +49,18 @@ data class JmClientConfig(
 
 ---
 
-## 2. 域名故障切换与重试机制
+## 2. 域名健康路由、竞速与缓存机制
 
-`AbstractJmClient` 为 **主站域名** 与 **图床 CDN 域名** 分别维护独立的失败计数器：
+`AbstractJmClient` 通过 [`DomainRouter`](../app/src/main/java/com/justmcomic/jm/DomainRouter.kt) 与 [`JmResponseCache`](../app/src/main/java/com/justmcomic/jm/JmResponseCache.kt) 管理主站域名与图床 CDN 域名：
 
-1. 每次请求通过 `minBy { failCount }` 挑选当前历史失败次数最少的候选节点（同分按原顺序）。
-2. 当发生网络异常（`IOException`）、服务端 `5xx`、非 JSON 响应或 `/chapter` 返回空图片列表时，将该域名失败次数 `+1` 并自动切换至下一个最健康节点重试。
-3. **鉴权失败不重试**：当收到 `JmAuthExpiredException`（API 返回 401 `{"type":"auth_fail"}` 或网页端被重定向至 `/login`）时立即上抛，不消耗重试次数。
-4. **非幂等写操作不重试**：`POST /like`、`POST /ajax/vote_album`、`POST /favorite`、`POST /comment`、`POST /favorite_folder (type=add)` 强制 `retryTimesOverride = 0`，避免超时重发导致重复提交或收藏状态被二次翻转。
+1. **TTFB EMA 排序与 Top-K 分流**：主站优先复用响应头耗时（TTFB）最低的 1 个健康节点；图床 CDN 在健康且延迟接近的前 `imageTopK`（默认 3）个节点间轮询，避免单节点限流同时保留 HTTP/2 与 TLS 复用。
+2. **失败指数退避冷却（半开恢复）**：节点连续失败进入冷却（15s → 45s → 120s → 300s），冷却结束自动进入半开状态允许恢复，避免偶发失败被永久锁死；网络切换时调用 `resetNetworkPenalties()` 清空旧网络惩罚。
+3. **双调度模式**：
+   - `BALANCED_HEDGED`（App 默认）：冷启动/探测并发竞速（首个健康节点返回后仅等待 250ms 宽限窗口）；幂等 `GET` 请求慢于阈值（API 1.5s / 图片 3s）时向次优节点发起最多 1 次对冲，先返回有效响应者胜出并立即取消另一路。
+   - `LEGACY_SEQUENTIAL`（纯库默认，App 设置页可切回）：保留传统顺序故障切换，不发送备用对冲请求。
+4. **分级 TTL + LRU + Single-Flight 响应缓存**：支持 `forceRefresh = true` 穿透缓存（下拉刷新场景）；详情 10 分钟、列表/首页/榜单 5 分钟、搜索 3 分钟，上限 200 条。
+5. **鉴权失败不重试**：当收到 `JmAuthExpiredException`（API 返回 401 `{"type":"auth_fail"}` 或网页端被重定向至 `/login`）时立即上抛，不消耗重试次数。
+6. **非幂等写操作不重试不对冲**：`POST /like`、`POST /ajax/vote_album`、`POST /favorite`、`POST /comment`、`POST /favorite_folder (type=add)` 强制 `retryTimesOverride = 0`，避免超时重发导致重复提交或收藏状态被二次翻转。
 
 ---
 

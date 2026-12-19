@@ -1,8 +1,16 @@
 package com.justmcomic.jm
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
@@ -42,6 +50,26 @@ class JmApiClient(
     private var appVersion: String = JmConstants.DEFAULT_APP_VERSION
 
     @Volatile
+    private var skipInitialProbeFromSnapshot: Boolean = false
+
+    fun getCurrentAppVersion(): String = appVersion
+
+    fun setInitialAppVersion(version: String?) {
+        if (!version.isNullOrBlank() && JmTextParser.compareVersions(version, appVersion) > 0) {
+            appVersion = version
+            cachedFixedAuth = null
+        }
+    }
+
+    /**
+     * Marks this client as warm-started from a valid persisted route snapshot so cold-start
+     * user requests proceed immediately without blocking on domain discovery or probing.
+     */
+    fun markInitializedFromSnapshot() {
+        skipInitialProbeFromSnapshot = true
+    }
+
+    @Volatile
     private var cachedFixedAuth: Triple<Long, String, String>? = null
 
     @Volatile
@@ -58,20 +86,24 @@ class JmApiClient(
         if (!initialized) {
             initMutex.withLock {
                 if (!initialized) {
-                    if (config.autoUpdateDomain && config.customDomains.isEmpty()) {
-                        val updated = fetchLatestApiDomains()
-                        if (updated.isNotEmpty()) {
-                            setDomainList(updated)
+                    if (skipInitialProbeFromSnapshot && getDomainList().isNotEmpty()) {
+                        initialized = true
+                    } else {
+                        if (config.autoUpdateDomain && config.customDomains.isEmpty()) {
+                            val updated = fetchLatestApiDomains()
+                            if (updated.isNotEmpty()) {
+                                setDomainList(updated)
+                            }
                         }
-                    }
-                    if (config.autoSelectBestRoute && getDomainList().size > 1) {
-                        val best = probeApiDomainsInternal()
-                        if (best != null) {
-                            applySettingResponse(best.first, best.second)
-                            settingAppliedFromProbe = true
+                        if (config.autoSelectBestRoute && getDomainList().size > 1) {
+                            val best = probeApiDomainsInternal(waitForAll = false)
+                            if (best != null) {
+                                applySettingResponse(best.first, best.second)
+                                settingAppliedFromProbe = true
+                            }
                         }
+                        initialized = true
                     }
-                    initialized = true
                 }
             }
         }
@@ -94,27 +126,39 @@ class JmApiClient(
                 setDomainList(updated)
             }
         }
-        val best = probeApiDomainsInternal()
+        val best = probeApiDomainsInternal(waitForAll = true)
         if (best != null) {
             applySettingResponse(best.first, best.second)
         }
         probeImageDomainsInternal()
+        initialized = true
+        val latencies = getDomainLatencies()
+        val failures = getDomainFailCounts(isImage = false)
         return getDomainList().map { domain ->
             RouteLatency(
                 domain = domain,
-                latencyMs = domainLatencyMs[domain],
-                failCount = domainFailCounts[domain] ?: 0,
+                latencyMs = latencies[domain],
+                failCount = failures[domain] ?: 0,
             )
         }
     }
 
-    private suspend fun probeApiDomainsInternal(): Pair<JmHttpResponse, JsonObject>? {
+    private sealed interface ProbeEvent {
+        data class Result(val value: Triple<Long, JmHttpResponse, JsonObject>?) : ProbeEvent
+        data object GraceTimeout : ProbeEvent
+    }
+
+    private suspend fun probeApiDomainsInternal(
+        waitForAll: Boolean = false,
+        graceWindowMs: Long = 250L,
+    ): Pair<JmHttpResponse, JsonObject>? {
         val candidates = getDomainList()
         if (candidates.isEmpty()) return null
         val (ts, headers) = buildHeadersAndTs(API_SETTING, includeAuth = false)
         val results = coroutineScope {
-            candidates.map { domain ->
-                async {
+            val channel = Channel<Triple<Long, JmHttpResponse, JsonObject>?>(Channel.UNLIMITED)
+            val jobs = candidates.map { domain ->
+                launch {
                     val url = JmTextParser.formatUrl(API_SETTING, domain)
                     val startNs = System.nanoTime()
                     try {
@@ -125,24 +169,63 @@ class JmApiClient(
                                 headers = headers,
                                 // Probe anonymously so route latency checks never leak or disturb logged-in cookies.
                                 cookies = emptyMap(),
+                                timeoutProfile = JmTimeoutProfile.PROBE,
                             )
                         )
-                        validateResponseForRetry(resp, isImage = false, ts = ts)
                         val decoded = decodeAndValidateApiResponse(resp, ts) as? JsonObject
                             ?: throw JmResponseException("setting 响应不是 JSON 对象", resp.statusCode, resp.url)
                         val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                        recordDomainResult(domain, elapsedMs, isImage = false, success = true)
-                        Triple(elapsedMs, resp, decoded)
-                    } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        val latencyMetric = resp.ttfbMs ?: elapsedMs
+                        recordDomainResult(domain, latencyMetric, isImage = false, success = true)
+                        channel.trySend(Triple(latencyMetric, resp, decoded))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
                         recordDomainResult(domain, latencyMs = null, isImage = false, success = false)
-                        null
+                        channel.trySend(null)
                     }
                 }
-            }.awaitAll()
+            }
+
+            val collected = ArrayList<Triple<Long, JmHttpResponse, JsonObject>>()
+            var received = 0
+            var graceTimerJob: Job? = null
+            val graceExpired = CompletableDeferred<Unit>()
+            try {
+                while (received < jobs.size) {
+                    val event = select<ProbeEvent> {
+                        channel.onReceive { ProbeEvent.Result(it) }
+                        if (graceTimerJob != null) {
+                            graceExpired.onAwait { ProbeEvent.GraceTimeout }
+                        }
+                    }
+                    when (event) {
+                        is ProbeEvent.Result -> {
+                            received++
+                            val value = event.value
+                            if (value != null) {
+                                collected.add(value)
+                                if (!waitForAll && graceTimerJob == null) {
+                                    graceTimerJob = launch(Dispatchers.Default) {
+                                        delay(graceWindowMs)
+                                        graceExpired.complete(Unit)
+                                    }
+                                }
+                            }
+                        }
+                        ProbeEvent.GraceTimeout -> break
+                    }
+                }
+            } finally {
+                graceTimerJob?.cancel()
+                for (job in jobs) {
+                    if (job.isActive) job.cancel()
+                }
+            }
+            collected
         }
         reorderDomainsByHealth(isImage = false)
-        return results.filterNotNull().minByOrNull { it.first }?.let { it.second to it.third }
+        return results.minByOrNull { it.first }?.let { it.second to it.third }
     }
 
     private suspend fun probeImageDomainsInternal() {
@@ -160,16 +243,19 @@ class JmApiClient(
                                 url = url,
                                 method = JmHttpRequest.Method.GET,
                                 headers = imageHeaders,
+                                timeoutProfile = JmTimeoutProfile.PROBE,
                             )
                         )
                         if (resp.statusCode in 200..399) {
                             val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                            recordDomainResult(domain, elapsedMs, isImage = true, success = true)
+                            val latencyMetric = resp.ttfbMs ?: elapsedMs
+                            recordDomainResult(domain, latencyMetric, isImage = true, success = true)
                         } else {
                             recordDomainResult(domain, latencyMs = null, isImage = true, success = false)
                         }
-                    } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.CancellationException) throw e
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
                         recordDomainResult(domain, latencyMs = null, isImage = true, success = false)
                     }
                 }
@@ -200,27 +286,61 @@ class JmApiClient(
 
     /**
      * Fetches the latest API domain list from BytePlus TOS domain servers.
+     * In [JmDispatchMode.BALANCED_HEDGED] mode, races all servers concurrently and cancels losers.
      */
     suspend fun fetchLatestApiDomains(): List<String> {
-        for (serverUrl in JmConstants.API_URL_DOMAIN_SERVER_LIST.shuffled()) {
-            try {
-                val resp = transport.execute(JmHttpRequest(url = serverUrl))
-                val cleaned = resp.bodyText.dropWhile { it.code > 0x7F }
-                if (cleaned.isBlank()) continue
-                val decoded = JmCrypto.decodeRespData(cleaned, "", JmConstants.API_DOMAIN_SERVER_SECRET)
-                val jsonObj = JmTextParser.tryParseJsonObject(decoded)
-                val serverList = (jsonObj["Server"] as? JsonArray)
-                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
-                    ?.filter { it.isNotEmpty() }
-                    .orEmpty()
-                if (serverList.isNotEmpty()) {
-                    return serverList
+        val urls = JmConstants.API_URL_DOMAIN_SERVER_LIST.shuffled()
+        if (config.dispatchMode != JmDispatchMode.BALANCED_HEDGED || urls.size <= 1) {
+            for (serverUrl in urls) {
+                val list = fetchDomainListFromServer(serverUrl)
+                if (list.isNotEmpty()) return list
+            }
+            return emptyList()
+        }
+
+        return coroutineScope {
+            val channel = Channel<List<String>>(Channel.UNLIMITED)
+            val jobs = urls.map { serverUrl ->
+                launch {
+                    val list = fetchDomainListFromServer(serverUrl)
+                    channel.trySend(list)
                 }
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
+            }
+            try {
+                repeat(jobs.size) {
+                    val result = channel.receive()
+                    if (result.isNotEmpty()) {
+                        return@coroutineScope result
+                    }
+                }
+                emptyList()
+            } finally {
+                for (job in jobs) {
+                    if (job.isActive) job.cancel()
+                }
             }
         }
-        return emptyList()
+    }
+
+    private suspend fun fetchDomainListFromServer(serverUrl: String): List<String> = try {
+        val resp = transport.execute(
+            JmHttpRequest(
+                url = serverUrl,
+                timeoutProfile = JmTimeoutProfile.PROBE,
+            )
+        )
+        val cleaned = resp.bodyText.dropWhile { it.code > 0x7F }
+        if (cleaned.isBlank()) return emptyList()
+        val decoded = JmCrypto.decodeRespData(cleaned, "", JmConstants.API_DOMAIN_SERVER_SECRET)
+        val jsonObj = JmTextParser.tryParseJsonObject(decoded)
+        (jsonObj["Server"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Exception) {
+        emptyList()
     }
 
     /**
@@ -237,10 +357,14 @@ class JmApiClient(
         return result to resp
     }
 
-    override suspend fun getAlbumDetail(albumId: String, allowRedirect: Boolean): JmAlbumDetail {
+    override suspend fun getAlbumDetail(
+        albumId: String,
+        allowRedirect: Boolean,
+        forceRefresh: Boolean,
+    ): JmAlbumDetail {
         ensureInitialized()
         val id = JmTextParser.parseToJmId(albumId)
-        val album = cached("album:$id") {
+        val album = cached("album:$id", tier = JmCacheTier.DETAIL, forceRefresh = forceRefresh) {
             val (resp, dataObj) = requestApiObject(
                 path = API_ALBUM,
                 queryParams = mapOf("id" to id),
@@ -256,7 +380,7 @@ class JmApiClient(
             JmTextParser.parseApiAlbum(dataObj)
         }
         if (allowRedirect && album.seriesId !in setOf("0", "", album.albumId)) {
-            return getAlbumDetail(album.seriesId, allowRedirect = false)
+            return getAlbumDetail(album.seriesId, allowRedirect = false, forceRefresh = forceRefresh)
         }
         return album
     }
@@ -265,10 +389,51 @@ class JmApiClient(
         photoId: String,
         fetchAlbum: Boolean,
         fetchScrambleId: Boolean,
+        forceRefresh: Boolean,
     ): JmPhotoDetail {
         ensureInitialized()
         val id = JmTextParser.parseToJmId(photoId)
-        val basePhoto = cached("photo:$id") {
+        val cachedScramble = if (fetchScrambleId && !forceRefresh) scrambleCache[id] else null
+
+        val (basePhoto, prefetchedScramble) = if (fetchScrambleId && cachedScramble == null) {
+            coroutineScope {
+                val photoDeferred = async { loadBasePhoto(id, forceRefresh) }
+                val scrambleDeferred = async { getScrambleId(id, forceRefresh = forceRefresh) }
+                photoDeferred.await() to scrambleDeferred.await()
+            }
+        } else {
+            loadBasePhoto(id, forceRefresh) to cachedScramble
+        }
+
+        if (prefetchedScramble != null) {
+            scrambleCache[basePhoto.photoId] = prefetchedScramble
+            scrambleCache[basePhoto.albumId] = prefetchedScramble
+        }
+
+        if (!fetchAlbum) {
+            return if (fetchScrambleId) {
+                basePhoto.copy(scrambleId = prefetchedScramble ?: getScrambleId(basePhoto.photoId, basePhoto.albumId, forceRefresh))
+            } else {
+                basePhoto
+            }
+        }
+
+        return coroutineScope {
+            val albumDeferred = async { getAlbumDetail(basePhoto.albumId, forceRefresh = forceRefresh) }
+            val resolvedScramble = if (fetchScrambleId) {
+                prefetchedScramble ?: async { getScrambleId(basePhoto.photoId, basePhoto.albumId, forceRefresh) }.await()
+            } else {
+                basePhoto.scrambleId
+            }
+            basePhoto.copy(
+                fromAlbum = albumDeferred.await(),
+                scrambleId = resolvedScramble,
+            )
+        }
+    }
+
+    private suspend fun loadBasePhoto(id: String, forceRefresh: Boolean): JmPhotoDetail =
+        cached("photo:$id", tier = JmCacheTier.DETAIL, forceRefresh = forceRefresh) {
             val (resp, dataObj) = requestApiObject(
                 path = API_CHAPTER,
                 queryParams = mapOf("id" to id),
@@ -281,30 +446,21 @@ class JmApiClient(
                     url = resp.url,
                 )
             }
-            val imageDomain = getImageDomainList().randomOrNull()
+            val imageDomain = getImageDomainList().firstOrNull()
                 ?: JmConstants.DEFAULT_DOMAIN_IMAGE_LIST.first()
             JmTextParser.parseApiPhoto(dataObj, imageDomain)
         }
 
-        if (!fetchAlbum && !fetchScrambleId) {
-            return basePhoto
-        }
-
-        return coroutineScope {
-            val albumDeferred = if (fetchAlbum) async { getAlbumDetail(basePhoto.albumId) } else null
-            val scrambleDeferred = if (fetchScrambleId) async { getScrambleId(basePhoto.photoId, basePhoto.albumId) } else null
-
-            basePhoto.copy(
-                fromAlbum = albumDeferred?.await() ?: basePhoto.fromAlbum,
-                scrambleId = scrambleDeferred?.await() ?: basePhoto.scrambleId,
-            )
-        }
-    }
-
-    suspend fun getScrambleId(photoId: String, albumId: String? = null): String {
-        scrambleCache[photoId]?.let { return it }
-        if (albumId != null) {
-            scrambleCache[albumId]?.let { return it }
+    suspend fun getScrambleId(
+        photoId: String,
+        albumId: String? = null,
+        forceRefresh: Boolean = false,
+    ): String {
+        if (!forceRefresh) {
+            scrambleCache[photoId]?.let { return it }
+            if (albumId != null) {
+                scrambleCache[albumId]?.let { return it }
+            }
         }
         val scrambleId = fetchScrambleId(photoId)
         scrambleCache[photoId] = scrambleId
@@ -345,10 +501,11 @@ class JmApiClient(
         subCategory: String?,
         year: Int?,
         month: Int?,
+        forceRefresh: Boolean,
     ): JmSearchPage {
         ensureInitialized()
         val cacheKey = "search:$searchQuery:$page:${target.mainTag}:${orderBy.value}:${time.value}:$year:$month"
-        return cached(cacheKey) {
+        return cached(cacheKey, tier = JmCacheTier.SEARCH, forceRefresh = forceRefresh) {
             val query = buildMap {
                 put("main_tag", target.mainTag.toString())
                 put("search_query", searchQuery)
@@ -366,7 +523,7 @@ class JmApiClient(
             )
             val redirectAid = (dataObj["redirect_aid"] as? JsonPrimitive)?.contentOrNull
             if (!redirectAid.isNullOrBlank()) {
-                return@cached JmSearchPage.wrapSingleAlbum(getAlbumDetail(redirectAid), page)
+                return@cached JmSearchPage.wrapSingleAlbum(getAlbumDetail(redirectAid, forceRefresh = forceRefresh), page)
             }
             JmTextParser.parseApiSearchPage(dataObj, page)
         }
@@ -378,6 +535,7 @@ class JmApiClient(
         category: JmCategory,
         orderBy: JmOrderBy,
         subCategory: String?,
+        forceRefresh: Boolean,
     ): JmCategoryPage {
         ensureInitialized()
         val o = if (time != JmTimeRange.ALL) "${orderBy.value}_${time.value}" else orderBy.value
@@ -386,40 +544,49 @@ class JmApiClient(
         } else {
             category.value
         }
-        val (_, dataObj) = requestApiObject(
-            path = API_CATEGORIES_FILTER,
-            queryParams = mapOf(
-                "page" to page.toString(),
-                "order" to "",
-                "c" to effectiveCategory,
-                "o" to o,
-            ),
-        )
-        return JmTextParser.parseApiSearchPage(dataObj, page)
+        val cacheKey = "categories:$page:$effectiveCategory:$o"
+        return cached(cacheKey, tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val (_, dataObj) = requestApiObject(
+                path = API_CATEGORIES_FILTER,
+                queryParams = mapOf(
+                    "page" to page.toString(),
+                    "order" to "",
+                    "c" to effectiveCategory,
+                    "o" to o,
+                ),
+            )
+            JmTextParser.parseApiSearchPage(dataObj, page)
+        }
     }
 
-    override suspend fun getWeek(): JmWeekInfo {
+    override suspend fun getWeek(forceRefresh: Boolean): JmWeekInfo {
         ensureInitialized()
-        val (_, dataObj) = requestApiObject(path = API_WEEK)
-        return JmTextParser.parseApiWeekInfo(dataObj)
+        return cached("week_info", tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val (_, dataObj) = requestApiObject(path = API_WEEK)
+            JmTextParser.parseApiWeekInfo(dataObj)
+        }
     }
 
     override suspend fun weekFilter(
         categoryId: String?,
         weekType: String,
         page: Int,
+        forceRefresh: Boolean,
     ): JmWeekPage {
         require(page >= 1) { "页码必须大于等于 1: $page" }
         ensureInitialized()
-        val (_, dataObj) = requestApiObject(
-            path = API_WEEK_FILTER,
-            queryParams = mapOf(
-                "id" to categoryId.orEmpty(),
-                "type" to weekType,
-                "page" to page.toString(),
-            ),
-        )
-        return JmTextParser.parseApiWeekPage(dataObj, page)
+        val cacheKey = "week_filter:${categoryId.orEmpty()}:$weekType:$page"
+        return cached(cacheKey, tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val (_, dataObj) = requestApiObject(
+                path = API_WEEK_FILTER,
+                queryParams = mapOf(
+                    "id" to categoryId.orEmpty(),
+                    "type" to weekType,
+                    "page" to page.toString(),
+                ),
+            )
+            JmTextParser.parseApiWeekPage(dataObj, page)
+        }
     }
 
     override suspend fun albumTracking(
@@ -890,60 +1057,75 @@ class JmApiClient(
     override suspend fun fetchAlbumCoverBytes(albumId: String, size: String): ByteArray =
         fetchImageBytes(getAlbumCoverUrl(albumId, size))
 
-    override suspend fun getHomePromote(): JmHomePage {
+    override suspend fun getHomePromote(forceRefresh: Boolean): JmHomePage {
         ensureInitialized()
-        val (_, elem) = requestApiElement(
-            path = API_PROMOTE,
-            queryParams = langParams(),
-        )
-        val sections = JmTextParser.parseApiPromoteSections(elem)
-        return JmHomePage(sections = sections)
+        return cached("home_promote:${config.language}", tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val (_, elem) = requestApiElement(
+                path = API_PROMOTE,
+                queryParams = langParams(),
+            )
+            val sections = JmTextParser.parseApiPromoteSections(elem)
+            JmHomePage(sections = sections)
+        }
     }
 
-    override suspend fun getPromoteList(promoteId: String, page: Int): JmPromoteListPage {
+    override suspend fun getPromoteList(
+        promoteId: String,
+        page: Int,
+        forceRefresh: Boolean,
+    ): JmPromoteListPage {
         ensureInitialized()
-        val (_, elem) = requestApiElement(
-            path = API_PROMOTE_LIST,
-            queryParams = langParams(mapOf("id" to promoteId, "page" to page.toString())),
-        )
-        return JmTextParser.parseApiPromoteListPage(elem, page, JmConstants.PAGE_SIZE_PROMOTE_LIST)
+        return cached("promote_list:$promoteId:$page:${config.language}", tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val (_, elem) = requestApiElement(
+                path = API_PROMOTE_LIST,
+                queryParams = langParams(mapOf("id" to promoteId, "page" to page.toString())),
+            )
+            JmTextParser.parseApiPromoteListPage(elem, page, JmConstants.PAGE_SIZE_PROMOTE_LIST)
+        }
     }
 
-    override suspend fun getLatestComics(page: Int): JmPromoteListPage {
+    override suspend fun getLatestComics(page: Int, forceRefresh: Boolean): JmPromoteListPage {
         ensureInitialized()
-        val (_, elem) = requestApiElement(
-            path = API_LATEST,
-            queryParams = langParams(mapOf("page" to page.toString())),
-        )
-        return JmTextParser.parseApiPromoteListPage(elem, page, JmConstants.PAGE_SIZE_LATEST)
+        return cached("latest:$page:${config.language}", tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val (_, elem) = requestApiElement(
+                path = API_LATEST,
+                queryParams = langParams(mapOf("page" to page.toString())),
+            )
+            JmTextParser.parseApiPromoteListPage(elem, page, JmConstants.PAGE_SIZE_LATEST)
+        }
     }
 
     override suspend fun getSerialization(
         type: JmSerializationType,
         date: Int,
         page: Int,
+        forceRefresh: Boolean,
     ): JmPromoteListPage {
         ensureInitialized()
-        val (_, elem) = requestApiElement(
-            path = API_SERIALIZATION,
-            queryParams = langParams(
-                mapOf(
-                    "type" to type.value,
-                    "date" to date.toString(),
-                    "page" to page.toString(),
-                )
-            ),
-        )
-        return JmTextParser.parseApiPromoteListPage(elem, page, JmConstants.PAGE_SIZE_PROMOTE_LIST)
+        return cached("serialization:${type.value}:$date:$page:${config.language}", tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val (_, elem) = requestApiElement(
+                path = API_SERIALIZATION,
+                queryParams = langParams(
+                    mapOf(
+                        "type" to type.value,
+                        "date" to date.toString(),
+                        "page" to page.toString(),
+                    )
+                ),
+            )
+            JmTextParser.parseApiPromoteListPage(elem, page, JmConstants.PAGE_SIZE_PROMOTE_LIST)
+        }
     }
 
-    override suspend fun getHotTags(): List<String> {
+    override suspend fun getHotTags(forceRefresh: Boolean): List<String> {
         ensureInitialized()
-        val (_, elem) = requestApiElement(
-            path = API_HOT_TAGS,
-            queryParams = langParams(),
-        )
-        return JmTextParser.parseApiHotTags(elem)
+        return cached("hot_tags:${config.language}", tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val (_, elem) = requestApiElement(
+                path = API_HOT_TAGS,
+                queryParams = langParams(),
+            )
+            JmTextParser.parseApiHotTags(elem)
+        }
     }
 
     override suspend fun likeAlbum(albumId: String): JmLikeResult {
@@ -958,6 +1140,11 @@ class JmApiClient(
         return JmTextParser.parseApiLikeResult(dataObj)
     }
 
+    private data class ParsedApiPayload(
+        val outer: JsonObject,
+        val decodedElem: JsonElement?,
+    )
+
     private suspend fun requestApiElement(
         path: String,
         method: JmHttpRequest.Method = JmHttpRequest.Method.GET,
@@ -969,7 +1156,7 @@ class JmApiClient(
     ): Pair<JmHttpResponse, JsonElement> {
         val executeOnce: suspend () -> Pair<JmHttpResponse, JsonElement> = {
             val (ts, headers) = buildHeadersAndTs(path)
-            val resp = executeWithRetry(
+            val (resp, payload) = executeWithRetryDecoded(
                 urlOrPath = path,
                 method = method,
                 headers = headers,
@@ -978,9 +1165,59 @@ class JmApiClient(
                 cookiesOverride = cookiesOverride,
                 ts = ts,
                 retryTimesOverride = retryTimesOverride,
+                timeoutProfile = JmTimeoutProfile.API,
+                decoder = { httpResp ->
+                    if (httpResp.statusCode >= 500) {
+                        val msg = JmConstants.JM_ERROR_STATUS_CODE[httpResp.statusCode]
+                            ?: "HTTP状态码: ${httpResp.statusCode}"
+                        throw JmResponseException(
+                            message = "禁漫API异常响应, $msg",
+                            httpCode = httpResp.statusCode,
+                            url = httpResp.url,
+                            responseBody = httpResp.bodyText,
+                        )
+                    }
+                    // Parse and decrypt once; only retry on non-JSON, 5xx, or incomplete chapter payloads.
+                    val outer = try {
+                        JmTextParser.tryParseJsonObject(httpResp.bodyText)
+                    } catch (e: Exception) {
+                        throw JmResponseException(
+                            message = "请求不是 json 格式，强制重试！响应文本: [${JmTextParser.limitText(httpResp.bodyText, 200)}]",
+                            httpCode = httpResp.statusCode,
+                            url = httpResp.url,
+                            responseBody = httpResp.bodyText,
+                            cause = e,
+                        )
+                    }
+                    val outerCode = (outer["code"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+                    val encoded = (outer["data"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                    val decodedElem = if (!encoded.isNullOrEmpty()) {
+                        val plain = runCatching { JmCrypto.decodeRespData(encoded, ts) }.getOrNull()
+                        if (plain != null) {
+                            runCatching { JmTextParser.json.parseToJsonElement(plain) }.getOrNull()
+                        } else {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                    if (path == API_CHAPTER && httpResp.statusCode == 200 && outerCode == 200 &&
+                        decodedElem is JsonObject &&
+                        decodedElem.containsKey("name") &&
+                        (decodedElem["images"] as? JsonArray).isNullOrEmpty()
+                    ) {
+                        throw JmResponseException(
+                            message = "章节返回数据不完整，强制重试！",
+                            httpCode = httpResp.statusCode,
+                            url = httpResp.url,
+                        )
+                    }
+                    ParsedApiPayload(outer = outer, decodedElem = decodedElem)
+                },
             )
-            val decodedElem = decodeAndValidateApiResponse(resp, ts, allowEmptyData)
-            resp to decodedElem
+            // Validate 4xx / auth_fail / business status outside the retry loop so non-retryable responses never loop.
+            val finalElem = finalizeApiResponse(resp, payload.outer, payload.decodedElem, ts, allowEmptyData)
+            resp to finalElem
         }
         return if (path == API_LOGIN || path == API_SETTING) {
             executeOnce()
@@ -1049,6 +1286,27 @@ class JmApiClient(
         allowEmptyData: Boolean = false,
     ): JsonElement {
         val outer = JmTextParser.tryParseJsonObject(resp.bodyText)
+        val encoded = (outer["data"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        val decodedElem = if (!encoded.isNullOrEmpty()) {
+            val plain = runCatching { JmCrypto.decodeRespData(encoded, ts) }.getOrNull()
+            if (plain != null) {
+                runCatching { JmTextParser.json.parseToJsonElement(plain) }.getOrNull()
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        return finalizeApiResponse(resp, outer, decodedElem, ts, allowEmptyData)
+    }
+
+    private fun finalizeApiResponse(
+        resp: JmHttpResponse,
+        outer: JsonObject,
+        decodedElem: JsonElement?,
+        ts: String,
+        allowEmptyData: Boolean = false,
+    ): JsonElement {
         val outerCode = (outer["code"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
         val dataElem = outer["data"]
         val encoded = (dataElem as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
@@ -1064,16 +1322,6 @@ class JmApiClient(
         }
 
         // Check encrypted payload for auth_fail / auth keywords even before outer status checks
-        val decodedElem = if (!encoded.isNullOrEmpty()) {
-            val plain = runCatching { JmCrypto.decodeRespData(encoded, ts) }.getOrNull()
-            if (plain != null) {
-                runCatching { JmTextParser.json.parseToJsonElement(plain) }.getOrNull()
-            } else {
-                null
-            }
-        } else {
-            null
-        }
         if (decodedElem is JsonObject) {
             val typeStr = (decodedElem["type"] as? JsonPrimitive)?.contentOrNull
             val statusStr = (decodedElem["status"] as? JsonPrimitive)?.contentOrNull

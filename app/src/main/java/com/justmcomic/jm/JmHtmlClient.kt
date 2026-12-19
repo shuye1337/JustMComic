@@ -1,8 +1,14 @@
 package com.justmcomic.jm
 
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
@@ -30,16 +36,24 @@ class JmHtmlClient(
 ) {
     private val domainInitMutex = Mutex()
 
+    @Volatile
+    private var skipInitialProbeFromSnapshot: Boolean = false
+
+    fun markInitializedFromSnapshot() {
+        skipInitialProbeFromSnapshot = true
+    }
+
     override suspend fun ensureInitialized() {
         if (getDomainList().isNotEmpty()) return
         domainInitMutex.withLock {
             if (getDomainList().isNotEmpty()) return
+            if (skipInitialProbeFromSnapshot && getDomainList().isNotEmpty()) return
             if (config.autoSelectBestRoute) {
                 val all = runCatching { discoverAllHtmlDomains() }.getOrDefault(emptyList())
                 val candidates = all.ifEmpty { listOf(discoverHtmlDomain()) }
                 setDomainList(candidates)
                 if (candidates.size > 1) {
-                    probeHtmlDomainsInternal()
+                    probeHtmlDomainsInternal(waitForAll = false)
                 }
             } else {
                 val discovered = discoverHtmlDomain()
@@ -57,22 +71,33 @@ class JmHtmlClient(
                 runCatching { discoverHtmlDomain() }.getOrNull()?.let { setDomainList(listOf(it)) }
             }
         }
-        probeHtmlDomainsInternal()
+        probeHtmlDomainsInternal(waitForAll = true)
+        val latencies = getDomainLatencies()
+        val failures = getDomainFailCounts(isImage = false)
         return getDomainList().map { domain ->
             RouteLatency(
                 domain = domain,
-                latencyMs = domainLatencyMs[domain],
-                failCount = domainFailCounts[domain] ?: 0,
+                latencyMs = latencies[domain],
+                failCount = failures[domain] ?: 0,
             )
         }
     }
 
-    private suspend fun probeHtmlDomainsInternal() {
+    private sealed interface HtmlProbeEvent {
+        data class Result(val ok: Boolean) : HtmlProbeEvent
+        data object GraceTimeout : HtmlProbeEvent
+    }
+
+    private suspend fun probeHtmlDomainsInternal(
+        waitForAll: Boolean = false,
+        graceWindowMs: Long = 250L,
+    ) {
         val candidates = getDomainList()
         if (candidates.size <= 1) return
         coroutineScope {
-            candidates.map { domain ->
-                async {
+            val channel = Channel<Boolean>(Channel.UNLIMITED)
+            val jobs = candidates.map { domain ->
+                launch {
                     val url = JmTextParser.formatUrl("/", domain)
                     val startNs = System.nanoTime()
                     try {
@@ -81,21 +106,57 @@ class JmHtmlClient(
                                 url = url,
                                 headers = JmConstants.newHtmlHeaders(domain),
                                 cookies = cookiesMap,
+                                timeoutProfile = JmTimeoutProfile.PROBE,
                             )
                         )
                         if (resp.statusCode == 200) {
                             validateHtmlSuccess(resp, "/")
                             val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                            recordDomainResult(domain, elapsedMs, isImage = false, success = true)
+                            val latencyMetric = resp.ttfbMs ?: elapsedMs
+                            recordDomainResult(domain, latencyMetric, isImage = false, success = true)
+                            channel.trySend(true)
                         } else {
                             recordDomainResult(domain, latencyMs = null, isImage = false, success = false)
+                            channel.trySend(false)
                         }
-                    } catch (e: Exception) {
-                        if (e is kotlinx.coroutines.CancellationException) throw e
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
                         recordDomainResult(domain, latencyMs = null, isImage = false, success = false)
+                        channel.trySend(false)
                     }
                 }
-            }.awaitAll()
+            }
+            var received = 0
+            var graceTimerJob: Job? = null
+            val graceExpired = CompletableDeferred<Unit>()
+            try {
+                while (received < jobs.size) {
+                    val event = select<HtmlProbeEvent> {
+                        channel.onReceive { HtmlProbeEvent.Result(it) }
+                        if (graceTimerJob != null) {
+                            graceExpired.onAwait { HtmlProbeEvent.GraceTimeout }
+                        }
+                    }
+                    when (event) {
+                        is HtmlProbeEvent.Result -> {
+                            received++
+                            if (event.ok && !waitForAll && graceTimerJob == null) {
+                                graceTimerJob = launch(Dispatchers.Default) {
+                                    delay(graceWindowMs)
+                                    graceExpired.complete(Unit)
+                                }
+                            }
+                        }
+                        HtmlProbeEvent.GraceTimeout -> break
+                    }
+                }
+            } finally {
+                graceTimerJob?.cancel()
+                for (job in jobs) {
+                    if (job.isActive) job.cancel()
+                }
+            }
         }
         reorderDomainsByHealth(isImage = false)
     }
@@ -111,6 +172,7 @@ class JmHtmlClient(
                     url = currentUrl,
                     headers = JmConstants.newHtmlHeaders(),
                     followRedirects = false,
+                    timeoutProfile = JmTimeoutProfile.PROBE,
                 )
             )
             when (resp.statusCode) {
@@ -137,6 +199,7 @@ class JmHtmlClient(
             JmHttpRequest(
                 url = JmConstants.JM_PUB_URL,
                 headers = JmConstants.newHtmlHeaders(),
+                timeoutProfile = JmTimeoutProfile.PROBE,
             )
         )
         if (resp.statusCode != 200) {
@@ -159,10 +222,14 @@ class JmHtmlClient(
         return JmConstants.newHtmlHeaders(resolvedDomain) + baseHeaders
     }
 
-    override suspend fun getAlbumDetail(albumId: String, allowRedirect: Boolean): JmAlbumDetail {
+    override suspend fun getAlbumDetail(
+        albumId: String,
+        allowRedirect: Boolean,
+        forceRefresh: Boolean,
+    ): JmAlbumDetail {
         ensureInitialized()
         val id = JmTextParser.parseToJmId(albumId)
-        return cached("html_album:$id") {
+        return cached("html_album:$id", tier = JmCacheTier.DETAIL, forceRefresh = forceRefresh) {
             val resp = getJmHtml("/album/$id")
             JmTextParser.parseHtmlAlbum(resp.bodyText)
         }
@@ -172,56 +239,69 @@ class JmHtmlClient(
         photoId: String,
         fetchAlbum: Boolean,
         fetchScrambleId: Boolean,
+        forceRefresh: Boolean,
     ): JmPhotoDetail {
         ensureInitialized()
         val id = JmTextParser.parseToJmId(photoId)
-        val photo = cached("html_photo:$id") {
+        val photo = cached("html_photo:$id", tier = JmCacheTier.DETAIL, forceRefresh = forceRefresh) {
             val resp = getJmHtml("/photo/$id")
             JmTextParser.parseHtmlPhoto(resp.bodyText)
         }
         return if (fetchAlbum) {
-            photo.copy(fromAlbum = getAlbumDetail(photo.albumId))
+            photo.copy(fromAlbum = getAlbumDetail(photo.albumId, forceRefresh = forceRefresh))
         } else {
             photo
         }
     }
 
-    override suspend fun getHomePromote(): JmHomePage {
+    override suspend fun getHomePromote(forceRefresh: Boolean): JmHomePage {
         ensureInitialized()
-        return cached("html_home") {
+        return cached("html_home", tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
             val resp = getJmHtml("/")
             JmTextParser.parseHtmlHomePage(resp.bodyText)
         }
     }
 
-    override suspend fun getPromoteList(promoteId: String, page: Int): JmPromoteListPage {
+    override suspend fun getPromoteList(
+        promoteId: String,
+        page: Int,
+        forceRefresh: Boolean,
+    ): JmPromoteListPage {
         ensureInitialized()
         val webPage = if (page <= 0) 1 else page
-        val resp = getJmHtml("/promotes/$promoteId", queryParams = mapOf("page" to webPage.toString()))
-        return JmTextParser.parseHtmlPromoteListPage(resp.bodyText, webPage)
+        return cached("html_promote:$promoteId:$webPage", tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val resp = getJmHtml("/promotes/$promoteId", queryParams = mapOf("page" to webPage.toString()))
+            JmTextParser.parseHtmlPromoteListPage(resp.bodyText, webPage)
+        }
     }
 
-    override suspend fun getLatestComics(page: Int): JmPromoteListPage {
+    override suspend fun getLatestComics(page: Int, forceRefresh: Boolean): JmPromoteListPage {
         ensureInitialized()
         val webPage = if (page <= 0) 1 else page
-        val resp = getJmHtml(
-            path = API_CATEGORY,
-            queryParams = mapOf("o" to JmOrderBy.LATEST.value, "page" to webPage.toString()),
-        )
-        return JmTextParser.parseHtmlPromoteListPage(resp.bodyText, webPage, JmConstants.PAGE_SIZE_SEARCH)
+        return cached("html_latest:$webPage", tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val resp = getJmHtml(
+                path = API_CATEGORY,
+                queryParams = mapOf("o" to JmOrderBy.LATEST.value, "page" to webPage.toString()),
+            )
+            JmTextParser.parseHtmlPromoteListPage(resp.bodyText, webPage, JmConstants.PAGE_SIZE_SEARCH)
+        }
     }
 
     override suspend fun getSerialization(
         type: JmSerializationType,
         date: Int,
         page: Int,
+        forceRefresh: Boolean,
     ): JmPromoteListPage {
         ensureInitialized()
-        val resp = getJmHtml("/serialization/$date", queryParams = mapOf("page" to page.toString()))
-        return JmTextParser.parseHtmlPromoteListPage(resp.bodyText, page)
+        return cached("html_serialization:$date:$page", tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val resp = getJmHtml("/serialization/$date", queryParams = mapOf("page" to page.toString()))
+            JmTextParser.parseHtmlPromoteListPage(resp.bodyText, page)
+        }
     }
 
-    override suspend fun getHotTags(): List<String> = getHomePromote().hotTags
+    override suspend fun getHotTags(forceRefresh: Boolean): List<String> =
+        getHomePromote(forceRefresh = forceRefresh).hotTags
 
     override suspend fun likeAlbum(albumId: String): JmLikeResult {
         ensureInitialized()
@@ -254,13 +334,14 @@ class JmHtmlClient(
         subCategory: String?,
         year: Int?,
         month: Int?,
+        forceRefresh: Boolean,
     ): JmSearchPage {
         if (orderBy == JmOrderBy.OLD) {
             throw UnsupportedOperationException("最旧排序 (JmOrderBy.OLD) 仅移动端 API 客户端支持")
         }
         ensureInitialized()
         val cacheKey = "html_search:$searchQuery:$page:${target.mainTag}:${orderBy.value}:${time.value}:${category.value}:$subCategory:$year:$month"
-        return cached(cacheKey) {
+        return cached(cacheKey, tier = JmCacheTier.SEARCH, forceRefresh = forceRefresh) {
             val path = buildCategoryPath(API_SEARCH, category, subCategory)
             val query = buildMap {
                 put("main_tag", target.mainTag.toString())
@@ -291,38 +372,48 @@ class JmHtmlClient(
         category: JmCategory,
         orderBy: JmOrderBy,
         subCategory: String?,
+        forceRefresh: Boolean,
     ): JmCategoryPage {
         ensureInitialized()
         val path = buildCategoryPath(API_CATEGORY, category, subCategory)
-        val resp = getJmHtml(
-            path = path,
-            queryParams = mapOf(
-                "page" to page.toString(),
-                "o" to orderBy.value,
-                "t" to time.value,
-            ),
-        )
-        return JmTextParser.parseHtmlCategoryPage(resp.bodyText, page)
+        val cacheKey = "html_categories:$path:$page:${orderBy.value}:${time.value}"
+        return cached(cacheKey, tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val resp = getJmHtml(
+                path = path,
+                queryParams = mapOf(
+                    "page" to page.toString(),
+                    "o" to orderBy.value,
+                    "t" to time.value,
+                ),
+            )
+            JmTextParser.parseHtmlCategoryPage(resp.bodyText, page)
+        }
     }
 
-    override suspend fun getWeek(): JmWeekInfo {
+    override suspend fun getWeek(forceRefresh: Boolean): JmWeekInfo {
         ensureInitialized()
-        val resp = getJmHtml(API_WEEK)
-        return JmTextParser.parseHtmlWeekInfo(resp.bodyText)
+        return cached("html_week_info", tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val resp = getJmHtml(API_WEEK)
+            JmTextParser.parseHtmlWeekInfo(resp.bodyText)
+        }
     }
 
     override suspend fun weekFilter(
         categoryId: String?,
         weekType: String,
         page: Int,
+        forceRefresh: Boolean,
     ): JmWeekPage {
         require(page >= 1) { "页码必须大于等于 1: $page" }
         if (page > 1) return JmWeekPage(emptyList(), 0, page)
         ensureInitialized()
-        val path = if (!categoryId.isNullOrBlank()) "$API_WEEK/$categoryId" else API_WEEK
-        val query = if (weekType.isNotBlank()) mapOf("type" to weekType) else emptyMap()
-        val resp = getJmHtml(path, query)
-        return JmTextParser.parseHtmlWeekPage(resp.bodyText, page)
+        val cacheKey = "html_week_filter:${categoryId.orEmpty()}:$weekType:$page"
+        return cached(cacheKey, tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val path = if (!categoryId.isNullOrBlank()) "$API_WEEK/$categoryId" else API_WEEK
+            val query = if (weekType.isNotBlank()) mapOf("type" to weekType) else emptyMap()
+            val resp = getJmHtml(path, query)
+            JmTextParser.parseHtmlWeekPage(resp.bodyText, page)
+        }
     }
 
     override suspend fun albumTracking(

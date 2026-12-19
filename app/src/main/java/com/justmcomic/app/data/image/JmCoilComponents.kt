@@ -18,8 +18,12 @@ import coil.key.Keyer
 import coil.memory.MemoryCache
 import coil.request.Options
 import com.justmcomic.app.data.network.JmClientManager
+import com.justmcomic.app.data.network.ReaderPriorityGate
 import com.justmcomic.jm.JmConstants
+import com.justmcomic.jm.JmImageDecoder
 import com.justmcomic.jm.JmImageDetail
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okio.Buffer
 import okio.FileSystem
 import okio.Path.Companion.toOkioPath
@@ -36,6 +40,12 @@ data class JmCoverRequest(
 data class JmPageRequest(
     val imageDetail: JmImageDetail,
     val localPath: String? = null,
+    val isMemoryPreload: Boolean = false,
+)
+
+data class JmImagePipeline(
+    val imageLoader: ImageLoader,
+    val diskStore: JmImageDiskStore,
 )
 
 class JmCoverKeyer : Keyer<JmCoverRequest> {
@@ -52,6 +62,7 @@ class JmCoverFetcher(
     private val data: JmCoverRequest,
     private val options: Options,
     private val clientManager: JmClientManager,
+    private val diskStore: JmImageDiskStore,
 ) : Fetcher {
     override suspend fun fetch(): FetchResult {
         val localFile = data.localCoverPath?.let(::File)?.takeIf { it.exists() }
@@ -62,31 +73,41 @@ class JmCoverFetcher(
                 dataSource = DataSource.DISK,
             )
         }
-        val client = clientManager.currentClient()
-        val directPath = data.directImagePath?.trim().orEmpty()
-        val bytes = if (directPath.isNotEmpty()) {
-            val url = if (directPath.startsWith("http://") || directPath.startsWith("https://")) {
-                directPath
+        val diskKey = JmImageDiskStore.coverKey(
+            albumId = data.albumId,
+            size = data.size,
+            directImagePath = data.directImagePath,
+        )
+        val (bytes, fromDisk) = diskStore.getOrFetchRawBytes(diskKey) {
+            val client = clientManager.currentClient()
+            val directPath = data.directImagePath?.trim().orEmpty()
+            if (directPath.isNotEmpty()) {
+                val url = if (directPath.startsWith("http://") || directPath.startsWith("https://")) {
+                    directPath
+                } else {
+                    val imgDomain = client.getImageDomainList().firstOrNull()
+                        ?: JmConstants.DEFAULT_DOMAIN_IMAGE_LIST.first()
+                    "${JmConstants.PROTOCOL_HTTPS}$imgDomain/${directPath.trimStart('/')}"
+                }
+                client.fetchImageBytes(url)
             } else {
-                val imgDomain = client.getImageDomainList().firstOrNull()
-                    ?: JmConstants.DEFAULT_DOMAIN_IMAGE_LIST.first()
-                "${JmConstants.PROTOCOL_HTTPS}$imgDomain/${directPath.trimStart('/')}"
+                client.fetchAlbumCoverBytes(data.albumId, data.size)
             }
-            client.fetchImageBytes(url)
-        } else {
-            client.fetchAlbumCoverBytes(data.albumId, data.size)
         }
         val buffer = Buffer().write(bytes)
         return SourceResult(
             source = ImageSource(buffer, options.context),
             mimeType = "image/jpeg",
-            dataSource = DataSource.NETWORK,
+            dataSource = if (fromDisk) DataSource.DISK else DataSource.NETWORK,
         )
     }
 
-    class Factory(private val clientManager: JmClientManager) : Fetcher.Factory<JmCoverRequest> {
+    class Factory(
+        private val clientManager: JmClientManager,
+        private val diskStore: JmImageDiskStore,
+    ) : Fetcher.Factory<JmCoverRequest> {
         override fun create(data: JmCoverRequest, options: Options, imageLoader: ImageLoader): Fetcher =
-            JmCoverFetcher(data, options, clientManager)
+            JmCoverFetcher(data, options, clientManager, diskStore)
     }
 }
 
@@ -94,6 +115,8 @@ class JmPageFetcher(
     private val data: JmPageRequest,
     private val options: Options,
     private val clientManager: JmClientManager,
+    private val diskStore: JmImageDiskStore,
+    private val priorityGate: ReaderPriorityGate,
 ) : Fetcher {
     override suspend fun fetch(): FetchResult {
         val localFile = data.localPath?.let(::File)?.takeIf { it.exists() }
@@ -107,22 +130,51 @@ class JmPageFetcher(
             )
         }
 
-        val client = clientManager.currentClient()
+        val diskKey = JmImageDiskStore.pageKey(data.imageDetail.photoId, data.imageDetail.filename)
+        val fetchAndDecode: suspend () -> FetchResult = {
+            val (rawBytes, fromDisk) = diskStore.getOrFetchRawBytes(diskKey) {
+                clientManager.currentClient().fetchImageBytes(data.imageDetail.downloadUrl)
+            }
+            try {
+                decodeToResult(rawBytes, fromDisk)
+            } catch (decodeError: Throwable) {
+                if (!fromDisk) throw decodeError
+                // Corrupt cached entry: evict and re-fetch once from network.
+                withContext(Dispatchers.IO) { diskStore.remove(diskKey) }
+                val (freshBytes, _) = diskStore.getOrFetchRawBytes(diskKey) {
+                    clientManager.currentClient().fetchImageBytes(data.imageDetail.downloadUrl)
+                }
+                decodeToResult(freshBytes, fromDisk = false)
+            }
+        }
+
+        return if (data.isMemoryPreload) {
+            priorityGate.withPreloadSlot { fetchAndDecode() }
+        } else {
+            priorityGate.withForeground { fetchAndDecode() }
+        }
+    }
+
+    private suspend fun decodeToResult(bytes: ByteArray, fromDisk: Boolean): DrawableResult {
         if (data.imageDetail.isGif) {
-            val bytes = client.fetchImageBytes(data.imageDetail.downloadUrl)
-            val drawable = decodeGifBytesDrawable(bytes)
+            val drawable = withContext(Dispatchers.Default) {
+                decodeGifBytesDrawable(bytes)
+            }
             return DrawableResult(
                 drawable = drawable,
                 isSampled = false,
-                dataSource = DataSource.NETWORK,
+                dataSource = if (fromDisk) DataSource.DISK else DataSource.NETWORK,
             )
         }
-
-        val bitmap = client.fetchDecodedImage(data.imageDetail, decode = true)
+        val scrambleId = data.imageDetail.scrambleId.toIntOrNull()
+        val splitCount = JmImageDecoder.calculateSplitCountByUrl(scrambleId, data.imageDetail.downloadUrl)
+        val bitmap = withContext(Dispatchers.Default) {
+            JmImageDecoder.decodeBytesToBitmap(bytes, splitCount)
+        }
         return DrawableResult(
             drawable = BitmapDrawable(options.context.resources, bitmap),
             isSampled = false,
-            dataSource = DataSource.NETWORK,
+            dataSource = if (fromDisk) DataSource.DISK else DataSource.NETWORK,
         )
     }
 
@@ -146,35 +198,46 @@ class JmPageFetcher(
         return BitmapDrawable(options.context.resources, bitmap)
     }
 
-    class Factory(private val clientManager: JmClientManager) : Fetcher.Factory<JmPageRequest> {
+    class Factory(
+        private val clientManager: JmClientManager,
+        private val diskStore: JmImageDiskStore,
+        private val priorityGate: ReaderPriorityGate,
+    ) : Fetcher.Factory<JmPageRequest> {
         override fun create(data: JmPageRequest, options: Options, imageLoader: ImageLoader): Fetcher =
-            JmPageFetcher(data, options, clientManager)
+            JmPageFetcher(data, options, clientManager, diskStore, priorityGate)
     }
 }
 
-fun buildJmImageLoader(
+fun buildJmImagePipeline(
     context: Context,
     clientManager: JmClientManager,
-): ImageLoader {
+    priorityGate: ReaderPriorityGate = ReaderPriorityGate(),
+): JmImagePipeline {
     val cacheDir = File(context.cacheDir, "coil_image_cache")
-    return ImageLoader.Builder(context)
+    val diskCache = DiskCache.Builder()
+        .directory(cacheDir)
+        .maxSizeBytes(256L * 1024L * 1024L)
+        .build()
+    val diskStore = JmImageDiskStore(CoilRawByteDiskCache(diskCache))
+    val imageLoader = ImageLoader.Builder(context)
         .components {
             add(JmCoverKeyer())
             add(JmPageKeyer())
-            add(JmCoverFetcher.Factory(clientManager))
-            add(JmPageFetcher.Factory(clientManager))
+            add(JmCoverFetcher.Factory(clientManager, diskStore))
+            add(JmPageFetcher.Factory(clientManager, diskStore, priorityGate))
         }
         .memoryCache {
             MemoryCache.Builder(context)
                 .maxSizePercent(0.25)
                 .build()
         }
-        .diskCache {
-            DiskCache.Builder()
-                .directory(cacheDir)
-                .maxSizeBytes(256L * 1024L * 1024L)
-                .build()
-        }
+        .diskCache(diskCache)
         .crossfade(true)
         .build()
+    return JmImagePipeline(imageLoader = imageLoader, diskStore = diskStore)
 }
+
+fun buildJmImageLoader(
+    context: Context,
+    clientManager: JmClientManager,
+): ImageLoader = buildJmImagePipeline(context, clientManager).imageLoader

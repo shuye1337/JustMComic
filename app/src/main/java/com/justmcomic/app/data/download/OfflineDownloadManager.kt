@@ -3,6 +3,7 @@ package com.justmcomic.app.data.download
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
+import com.justmcomic.app.data.image.JmImageDiskStore
 import com.justmcomic.app.data.local.AppDatabase
 import com.justmcomic.app.data.model.DownloadStatus
 import com.justmcomic.app.data.model.DownloadTaskState
@@ -11,27 +12,36 @@ import com.justmcomic.app.data.model.OfflineAlbumWithChapters
 import com.justmcomic.app.data.model.OfflineChapterRecord
 import com.justmcomic.app.data.model.OfflinePageRecord
 import com.justmcomic.app.data.network.JmClientManager
+import com.justmcomic.app.data.network.ReaderPriorityGate
 import com.justmcomic.jm.JmAlbumDetail
 import com.justmcomic.jm.JmEpisode
+import com.justmcomic.jm.JmImageDecoder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 class OfflineDownloadManager(
     private val context: Context,
     private val database: AppDatabase,
     private val clientManager: JmClientManager,
+    private val imageDiskStore: JmImageDiskStore? = null,
+    private val priorityGate: ReaderPriorityGate? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val chapterSemaphore = Semaphore(2)
@@ -163,7 +173,9 @@ class OfflineDownloadManager(
             val total = details.size
 
             val existingPages = database.getOfflinePages(ep.photoId).associateBy { it.pageIndex }
-            var completedCount = existingPages.count { (_, page) -> File(page.localPath).exists() }
+            val completedCount = AtomicInteger(existingPages.count { (_, page) -> File(page.localPath).exists() })
+            val progressMutex = Mutex()
+            val pageSemaphore = Semaphore(PAGES_PER_CHAPTER_CONCURRENCY)
 
             database.upsertOfflineChapter(
                 OfflineChapterRecord(
@@ -174,7 +186,7 @@ class OfflineDownloadManager(
                     scrambleId = photo.scrambleId,
                     pageCount = total,
                     status = DownloadStatus.DOWNLOADING,
-                    downloadedPages = completedCount,
+                    downloadedPages = completedCount.get(),
                     localDir = chapterDir.absolutePath,
                     updatedAtMillis = System.currentTimeMillis(),
                 )
@@ -185,65 +197,90 @@ class OfflineDownloadManager(
                     albumId = albumId,
                     albumTitle = albumTitle,
                     chapterTitle = chapterTitle,
-                    downloadedPages = completedCount,
+                    downloadedPages = completedCount.get(),
                     totalPages = total,
                     status = DownloadStatus.DOWNLOADING,
                 )
             )
             refreshOfflineAlbums()
 
-            for ((idx, imageDetail) in details.withIndex()) {
-                val existing = existingPages[idx]
-                if (existing != null && File(existing.localPath).exists()) {
-                    continue
-                }
-                val ext = if (imageDetail.isGif) "gif" else "webp"
-                val outFile = File(chapterDir, "${idx.toString().padStart(5, '0')}.$ext")
-                val bytes = if (imageDetail.isGif) {
-                    client.fetchImageBytes(imageDetail.downloadUrl)
-                } else {
-                    client.fetchDecodedImageBytes(
-                        image = imageDetail,
-                        decode = true,
-                        outputFormat = webpOutputFormat(),
-                        quality = 90,
-                    )
-                }
-                outFile.writeBytes(bytes)
-                database.upsertOfflinePage(
-                    OfflinePageRecord(
-                        photoId = ep.photoId,
-                        pageIndex = idx,
-                        fileName = outFile.name,
-                        localPath = outFile.absolutePath,
-                    )
-                )
-                completedCount++
-                database.upsertOfflineChapter(
-                    OfflineChapterRecord(
-                        photoId = ep.photoId,
-                        albumId = albumId,
-                        sortOrder = ep.sort,
-                        title = chapterTitle,
-                        scrambleId = photo.scrambleId,
-                        pageCount = total,
-                        status = DownloadStatus.DOWNLOADING,
-                        downloadedPages = completedCount,
-                        localDir = chapterDir.absolutePath,
-                        updatedAtMillis = System.currentTimeMillis(),
-                    )
-                )
-                updateTask(
-                    DownloadTaskState(
-                        photoId = ep.photoId,
-                        albumId = albumId,
-                        albumTitle = albumTitle,
-                        chapterTitle = chapterTitle,
-                        downloadedPages = completedCount,
-                        totalPages = total,
-                        status = DownloadStatus.DOWNLOADING,
-                    )
-                )
+            coroutineScope {
+                details.withIndex().map { (idx, imageDetail) ->
+                    launch {
+                        val existing = existingPages[idx]
+                        if (existing != null && File(existing.localPath).exists()) {
+                            return@launch
+                        }
+                        pageSemaphore.withPermit {
+                            // Yield to active foreground online reading before fetching offline pages.
+                            priorityGate?.awaitIdle()
+                            val ext = if (imageDetail.isGif) "gif" else "webp"
+                            val outFile = File(chapterDir, "${idx.toString().padStart(5, '0')}.$ext")
+                            val diskKey = JmImageDiskStore.pageKey(imageDetail.photoId, imageDetail.filename)
+                            val cachedRaw = withContext(Dispatchers.IO) {
+                                imageDiskStore?.readCachedRawBytes(diskKey)
+                            }
+                            val rawBytes = cachedRaw ?: client.fetchImageBytes(imageDetail.downloadUrl)
+                            val bytes = if (imageDetail.isGif) {
+                                rawBytes
+                            } else {
+                                val scrambleId = imageDetail.scrambleId.toIntOrNull()
+                                val splitCount = JmImageDecoder.calculateSplitCountByUrl(scrambleId, imageDetail.downloadUrl)
+                                if (splitCount <= 0) {
+                                    rawBytes
+                                } else {
+                                    withContext(Dispatchers.Default) {
+                                        JmImageDecoder.decodeImageBytes(
+                                            bytes = rawBytes,
+                                            num = splitCount,
+                                            outputFormat = webpOutputFormat(),
+                                            quality = 90,
+                                        )
+                                    }
+                                }
+                            }
+                            withContext(Dispatchers.IO) {
+                                outFile.writeBytes(bytes)
+                            }
+                            progressMutex.withLock {
+                                database.upsertOfflinePage(
+                                    OfflinePageRecord(
+                                        photoId = ep.photoId,
+                                        pageIndex = idx,
+                                        fileName = outFile.name,
+                                        localPath = outFile.absolutePath,
+                                    )
+                                )
+                                val done = completedCount.incrementAndGet()
+                                database.upsertOfflineChapter(
+                                    OfflineChapterRecord(
+                                        photoId = ep.photoId,
+                                        albumId = albumId,
+                                        sortOrder = ep.sort,
+                                        title = chapterTitle,
+                                        scrambleId = photo.scrambleId,
+                                        pageCount = total,
+                                        status = DownloadStatus.DOWNLOADING,
+                                        downloadedPages = done,
+                                        localDir = chapterDir.absolutePath,
+                                        updatedAtMillis = System.currentTimeMillis(),
+                                    )
+                                )
+                                updateTask(
+                                    DownloadTaskState(
+                                        photoId = ep.photoId,
+                                        albumId = albumId,
+                                        albumTitle = albumTitle,
+                                        chapterTitle = chapterTitle,
+                                        downloadedPages = done,
+                                        totalPages = total,
+                                        status = DownloadStatus.DOWNLOADING,
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }.joinAll()
             }
 
             database.upsertOfflineChapter(
@@ -406,4 +443,8 @@ class OfflineDownloadManager(
         } else {
             Bitmap.CompressFormat.WEBP
         }
+
+    companion object {
+        private const val PAGES_PER_CHAPTER_CONCURRENCY = 2
+    }
 }

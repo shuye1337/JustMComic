@@ -1,14 +1,16 @@
 package com.justmcomic.jm
 
 import android.graphics.Bitmap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.locks.ReentrantLock
-import kotlin.concurrent.withLock
 
 /**
  * Unified async interface for interacting with JMComic (mobile API or web HTML).
@@ -24,6 +26,9 @@ interface JmClient {
     fun setImageDomainList(domains: List<String>)
     fun getDomainLatencies(): Map<String, Long> = emptyMap()
     fun getImageDomainLatencies(): Map<String, Long> = emptyMap()
+    fun resetNetworkPenalties() {}
+    fun exportRouteSnapshot(): DomainRouteSnapshot? = null
+    fun importRouteSnapshot(snapshot: DomainRouteSnapshot, overwriteDomains: Boolean = true) {}
     suspend fun selectBestRoutes(): List<RouteLatency> = emptyList()
     fun getCookies(): Map<String, String>
     fun setCookies(cookies: Map<String, String>)
@@ -33,12 +38,17 @@ interface JmClient {
 
     // ==================== Comic Details & Media ====================
 
-    suspend fun getAlbumDetail(albumId: String, allowRedirect: Boolean = true): JmAlbumDetail
+    suspend fun getAlbumDetail(
+        albumId: String,
+        allowRedirect: Boolean = true,
+        forceRefresh: Boolean = false,
+    ): JmAlbumDetail
 
     suspend fun getPhotoDetail(
         photoId: String,
         fetchAlbum: Boolean = true,
         fetchScrambleId: Boolean = true,
+        forceRefresh: Boolean = false,
     ): JmPhotoDetail
 
     /**
@@ -106,19 +116,27 @@ interface JmClient {
 
     // ==================== Home Promote / Latest / Serialization / Like ====================
 
-    suspend fun getHomePromote(): JmHomePage
+    suspend fun getHomePromote(forceRefresh: Boolean = false): JmHomePage
 
-    suspend fun getPromoteList(promoteId: String, page: Int = 0): JmPromoteListPage
+    suspend fun getPromoteList(
+        promoteId: String,
+        page: Int = 0,
+        forceRefresh: Boolean = false,
+    ): JmPromoteListPage
 
-    suspend fun getLatestComics(page: Int = 0): JmPromoteListPage
+    suspend fun getLatestComics(
+        page: Int = 0,
+        forceRefresh: Boolean = false,
+    ): JmPromoteListPage
 
     suspend fun getSerialization(
         type: JmSerializationType = JmSerializationType.ALL,
         date: Int = 1,
         page: Int = 1,
+        forceRefresh: Boolean = false,
     ): JmPromoteListPage
 
-    suspend fun getHotTags(): List<String>
+    suspend fun getHotTags(forceRefresh: Boolean = false): List<String>
 
     suspend fun likeAlbum(albumId: String): JmLikeResult
 
@@ -134,6 +152,7 @@ interface JmClient {
         subCategory: String? = null,
         year: Int? = null,
         month: Int? = null,
+        forceRefresh: Boolean = false,
     ): JmSearchPage
 
     suspend fun searchSite(
@@ -197,25 +216,39 @@ interface JmClient {
         category: JmCategory = JmCategory.ALL,
         orderBy: JmOrderBy = JmOrderBy.LATEST,
         subCategory: String? = null,
+        forceRefresh: Boolean = false,
     ): JmCategoryPage
 
-    suspend fun dayRanking(page: Int = 1, category: JmCategory = JmCategory.ALL): JmCategoryPage =
-        categoriesFilter(page, JmTimeRange.TODAY, category, JmOrderBy.VIEW)
+    suspend fun dayRanking(
+        page: Int = 1,
+        category: JmCategory = JmCategory.ALL,
+        forceRefresh: Boolean = false,
+    ): JmCategoryPage =
+        categoriesFilter(page, JmTimeRange.TODAY, category, JmOrderBy.VIEW, forceRefresh = forceRefresh)
 
-    suspend fun weekRanking(page: Int = 1, category: JmCategory = JmCategory.ALL): JmCategoryPage =
-        categoriesFilter(page, JmTimeRange.WEEK, category, JmOrderBy.VIEW)
+    suspend fun weekRanking(
+        page: Int = 1,
+        category: JmCategory = JmCategory.ALL,
+        forceRefresh: Boolean = false,
+    ): JmCategoryPage =
+        categoriesFilter(page, JmTimeRange.WEEK, category, JmOrderBy.VIEW, forceRefresh = forceRefresh)
 
-    suspend fun monthRanking(page: Int = 1, category: JmCategory = JmCategory.ALL): JmCategoryPage =
-        categoriesFilter(page, JmTimeRange.MONTH, category, JmOrderBy.VIEW)
+    suspend fun monthRanking(
+        page: Int = 1,
+        category: JmCategory = JmCategory.ALL,
+        forceRefresh: Boolean = false,
+    ): JmCategoryPage =
+        categoriesFilter(page, JmTimeRange.MONTH, category, JmOrderBy.VIEW, forceRefresh = forceRefresh)
 
     // ==================== Weekly Must-See / Tracking / Profile / Tags / Novels ====================
 
-    suspend fun getWeek(): JmWeekInfo
+    suspend fun getWeek(forceRefresh: Boolean = false): JmWeekInfo
 
     suspend fun weekFilter(
         categoryId: String? = null,
         weekType: String = JmWeekType.MANGA.value,
         page: Int = 1,
+        forceRefresh: Boolean = false,
     ): JmWeekPage
 
     suspend fun albumTracking(
@@ -505,16 +538,11 @@ abstract class AbstractJmClient(
     private val reauthProvider: (suspend () -> Boolean)? = null,
 ) : JmClient {
 
-    private val domainLock = ReentrantLock()
-    private val domains: MutableList<String> = initialDomains.toMutableList()
-    private val imageDomains: MutableList<String> = (
-        config.customImageDomains.ifEmpty { JmConstants.DEFAULT_DOMAIN_IMAGE_LIST.shuffled() }
-    ).toMutableList()
-
-    protected val domainFailCounts = ConcurrentHashMap<String, Int>()
-    protected val imageDomainFailCounts = ConcurrentHashMap<String, Int>()
-    protected val domainLatencyMs = ConcurrentHashMap<String, Long>()
-    protected val imageDomainLatencyMs = ConcurrentHashMap<String, Long>()
+    protected val domainRouter = DomainRouter(
+        initialDomains = initialDomains,
+        initialImageDomains = config.customImageDomains.ifEmpty { JmConstants.DEFAULT_DOMAIN_IMAGE_LIST.shuffled() },
+        imageTopK = config.imageTopK,
+    )
 
     @Volatile
     protected var cookiesMap: Map<String, String> = config.initialCookies.toMap()
@@ -525,75 +553,47 @@ abstract class AbstractJmClient(
     @Volatile
     protected var currentUserId: String? = config.initialUserId?.takeIf { it.isNotBlank() }
 
-    private val cache = ConcurrentHashMap<String, Any>()
+    private val cache = JmResponseCache(maxEntries = config.cacheMaxEntries)
 
-    override fun getDomainList(): List<String> = domainLock.withLock { domains.toList() }
+    override fun getDomainList(): List<String> = domainRouter.getDomains()
 
     override fun setDomainList(domains: List<String>) {
-        val cleaned = domains.map { JmTextParser.parseToJmDomain(it) }.filter { it.isNotEmpty() }
-        domainLock.withLock {
-            this.domains.clear()
-            this.domains.addAll(cleaned)
-        }
+        domainRouter.setDomains(domains)
     }
 
-    override fun getImageDomainList(): List<String> = domainLock.withLock { imageDomains.toList() }
+    override fun getImageDomainList(): List<String> = domainRouter.getImageDomains()
 
-    override fun getDomainLatencies(): Map<String, Long> = domainLatencyMs.toMap()
+    override fun getDomainLatencies(): Map<String, Long> = domainRouter.getLatencies(isImage = false)
 
-    override fun getImageDomainLatencies(): Map<String, Long> = imageDomainLatencyMs.toMap()
+    override fun getImageDomainLatencies(): Map<String, Long> = domainRouter.getLatencies(isImage = true)
+
+    protected fun getDomainFailCounts(isImage: Boolean): Map<String, Int> =
+        domainRouter.getFailCounts(isImage = isImage)
 
     protected fun recordDomainResult(domain: String, latencyMs: Long?, isImage: Boolean, success: Boolean) {
-        val failMap = if (isImage) imageDomainFailCounts else domainFailCounts
-        val latMap = if (isImage) imageDomainLatencyMs else domainLatencyMs
-        if (success) {
-            failMap.remove(domain)
-            if (latencyMs != null) {
-                latMap.compute(domain) { _, prev ->
-                    if (prev == null) latencyMs else ((prev * 6 + latencyMs * 4) / 10)
-                }
-            }
-        } else {
-            failMap.merge(domain, 1) { old, one -> old + one }
-        }
+        domainRouter.recordResult(domain, latencyMs, isImage = isImage, success = success)
     }
 
     protected fun reorderDomainsByHealth(isImage: Boolean) {
-        val failMap = if (isImage) imageDomainFailCounts else domainFailCounts
-        val latMap = if (isImage) imageDomainLatencyMs else domainLatencyMs
-        domainLock.withLock {
-            val target = if (isImage) imageDomains else domains
-            val sorted = target.sortedWith(
-                compareBy<String>(
-                    { failMap[it] ?: 0 },
-                    { latMap[it] ?: Long.MAX_VALUE },
-                )
-            )
-            target.clear()
-            target.addAll(sorted)
-        }
+        domainRouter.reorderByHealth(isImage = isImage)
+    }
+
+    override fun resetNetworkPenalties() {
+        domainRouter.resetPenalties()
+    }
+
+    override fun exportRouteSnapshot(): DomainRouteSnapshot = domainRouter.exportSnapshot()
+
+    override fun importRouteSnapshot(snapshot: DomainRouteSnapshot, overwriteDomains: Boolean) {
+        domainRouter.importSnapshot(snapshot, overwriteDomains = overwriteDomains)
     }
 
     override fun setImageDomainList(domains: List<String>) {
-        val cleaned = domains.map { JmTextParser.parseToJmDomain(it) }.filter { it.isNotEmpty() }
-        domainLock.withLock {
-            this.imageDomains.clear()
-            this.imageDomains.addAll(cleaned)
-        }
+        domainRouter.setImageDomains(domains)
     }
 
-    protected fun registerImageDomainFirst(imgHost: String?): String? {
-        if (imgHost.isNullOrBlank()) return null
-        val domain = JmTextParser.parseToJmDomain(imgHost)
-        if (domain.isEmpty()) return null
-        domainLock.withLock {
-            if (imageDomains.firstOrNull() != domain) {
-                imageDomains.remove(domain)
-                imageDomains.add(0, domain)
-            }
-        }
-        return domain
-    }
+    protected fun registerImageDomainFirst(imgHost: String?): String? =
+        domainRouter.registerImageDomainFirst(imgHost)
 
     override fun getCookies(): Map<String, String> = cookiesMap
 
@@ -619,13 +619,14 @@ abstract class AbstractJmClient(
         }
     }
 
-    protected suspend fun <T : Any> cached(key: String, loader: suspend () -> T): T {
+    protected suspend fun <T : Any> cached(
+        key: String,
+        tier: JmCacheTier = JmCacheTier.DETAIL,
+        forceRefresh: Boolean = false,
+        loader: suspend () -> T,
+    ): T {
         if (!config.enableCache) return loader()
-        @Suppress("UNCHECKED_CAST")
-        (cache[key] as? T)?.let { return it }
-        val loaded = loader()
-        cache[key] = loaded
-        return loaded
+        return cache.getOrLoad(key = key, tier = tier, forceRefresh = forceRefresh, loader = loader)
     }
 
     protected open suspend fun ensureInitialized() {}
@@ -647,11 +648,16 @@ abstract class AbstractJmClient(
     }
 
     protected fun requireImageSuccess(response: JmHttpResponse) {
-        if (response.statusCode != 200 || response.bodyBytes.isEmpty()) {
+        val contentType = response.header("Content-Type")?.trim()?.lowercase().orEmpty()
+        val isNonImagePayload = contentType.startsWith("text/html") ||
+            contentType.startsWith("text/plain") ||
+            contentType.startsWith("application/json")
+        if (response.statusCode != 200 || response.bodyBytes.isEmpty() || isNonImagePayload) {
             val details = buildString {
                 append("禁漫图片获取失败: [${response.url}]")
                 if (response.statusCode != 200) append("，http状态码=${response.statusCode}")
                 if (response.bodyBytes.isEmpty()) append("，响应数据为空")
+                if (isNonImagePayload) append("，响应类型异常=$contentType")
             }
             throw JmResponseException(
                 message = details,
@@ -672,15 +678,51 @@ abstract class AbstractJmClient(
         isImage: Boolean = false,
         ts: String? = null,
         retryTimesOverride: Int? = null,
-    ): JmHttpResponse {
+        timeoutProfile: JmTimeoutProfile = if (isImage) JmTimeoutProfile.IMAGE else JmTimeoutProfile.API,
+    ): JmHttpResponse = executeWithRetryDecoded(
+        urlOrPath = urlOrPath,
+        method = method,
+        headers = headers,
+        queryParams = queryParams,
+        formBody = formBody,
+        cookiesOverride = cookiesOverride,
+        followRedirects = followRedirects,
+        isImage = isImage,
+        ts = ts,
+        retryTimesOverride = retryTimesOverride,
+        timeoutProfile = timeoutProfile,
+        decoder = { resp ->
+            validateResponseForRetry(resp, isImage, ts)
+            Unit
+        },
+    ).first
+
+    private sealed interface AttemptOutcome<out T> {
+        data class Success<T>(val response: JmHttpResponse, val decoded: T) : AttemptOutcome<T>
+        data class Failure(val error: RetryAttemptError) : AttemptOutcome<Nothing>
+        data class Fatal(val error: Throwable) : AttemptOutcome<Nothing>
+    }
+
+    protected suspend fun <T> executeWithRetryDecoded(
+        urlOrPath: String,
+        method: JmHttpRequest.Method = JmHttpRequest.Method.GET,
+        headers: Map<String, String> = emptyMap(),
+        queryParams: Map<String, String> = emptyMap(),
+        formBody: Map<String, String> = emptyMap(),
+        cookiesOverride: Map<String, String>? = null,
+        followRedirects: Boolean = true,
+        isImage: Boolean = false,
+        ts: String? = null,
+        retryTimesOverride: Int? = null,
+        timeoutProfile: JmTimeoutProfile = if (isImage) JmTimeoutProfile.IMAGE else JmTimeoutProfile.API,
+        decoder: (JmHttpResponse) -> T,
+    ): Pair<JmHttpResponse, T> {
         val maxRetry = retryTimesOverride ?: config.retryTimes
         require(maxRetry >= 0) { "retryTimes must be >= 0, got $maxRetry" }
 
         val isPath = urlOrPath.startsWith("/")
         val candidates: List<String>?
         val reqPath: String?
-        val failMap: ConcurrentHashMap<String, Int>?
-        val latencyMap: ConcurrentHashMap<String, Long>?
         val isImageTarget: Boolean
 
         if (isPath) {
@@ -690,8 +732,6 @@ abstract class AbstractJmClient(
             }
             reqPath = urlOrPath
             candidates = currentDomains
-            failMap = domainFailCounts
-            latencyMap = domainLatencyMs
             isImageTarget = false
         } else if (isImage) {
             val mediaInfo = JmTextParser.parseJmMediaUrl(
@@ -702,37 +742,59 @@ abstract class AbstractJmClient(
             if (mediaInfo != null) {
                 reqPath = mediaInfo.mediaPath
                 candidates = mediaInfo.candidateDomains
-                failMap = imageDomainFailCounts
-                latencyMap = imageDomainLatencyMs
                 isImageTarget = true
             } else {
                 reqPath = null
                 candidates = null
-                failMap = null
-                latencyMap = null
                 isImageTarget = false
             }
         } else {
             reqPath = null
             candidates = null
-            failMap = null
-            latencyMap = null
             isImageTarget = false
         }
 
         val effectiveCookies = cookiesOverride ?: cookiesMap
+        val allowHedging = config.dispatchMode == JmDispatchMode.BALANCED_HEDGED &&
+            method == JmHttpRequest.Method.GET &&
+            retryTimesOverride != 0 &&
+            config.maxHedgesPerRequest > 0 &&
+            candidates != null &&
+            candidates.size >= 2 &&
+            maxRetry >= 1
+
+        if (allowHedging && reqPath != null) {
+            return executeHedged(
+                urlOrPath = urlOrPath,
+                reqPath = reqPath,
+                candidates = candidates,
+                isImageTarget = isImageTarget,
+                isImage = isImage,
+                headers = headers,
+                queryParams = queryParams,
+                effectiveCookies = effectiveCookies,
+                followRedirects = followRedirects,
+                maxRetry = maxRetry,
+                timeoutProfile = timeoutProfile,
+                decoder = decoder,
+            )
+        }
+
         val errors = ArrayList<RetryAttemptError>()
+        val triedDomains = LinkedHashSet<String>()
 
         for (retry in 0..maxRetry) {
-            val domain = if (candidates != null && failMap != null && latencyMap != null) {
-                candidates.minWith(
-                    compareBy<String>(
-                        { failMap[it] ?: 0 },
-                        { latencyMap[it] ?: Long.MAX_VALUE },
-                    )
+            val domain = if (candidates != null) {
+                domainRouter.selectDomain(
+                    candidates = candidates,
+                    isImage = isImageTarget,
+                    exclude = triedDomains,
                 )
             } else {
                 null
+            }
+            if (domain != null) {
+                triedDomains.add(domain)
             }
             val reqUrl = if (domain != null && reqPath != null) {
                 JmTextParser.formatUrl(reqPath, domain)
@@ -752,19 +814,21 @@ abstract class AbstractJmClient(
                         formBody = formBody,
                         cookies = effectiveCookies,
                         followRedirects = followRedirects,
+                        timeoutProfile = timeoutProfile,
                     )
                 )
-                validateResponseForRetry(resp, isImage, ts)
+                val decoded = decoder(resp)
                 if (domain != null) {
                     val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
-                    recordDomainResult(domain, elapsedMs, isImageTarget, success = true)
+                    val latencyMetric = resp.ttfbMs ?: elapsedMs
+                    recordDomainResult(domain, latencyMetric, isImageTarget, success = true)
                 }
-                return resp
+                return resp to decoded
             } catch (e: JmAuthExpiredException) {
                 // Auth failures are terminal and should not burn retries across domains
                 throw e
             } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (e is CancellationException) throw e
                 if (e !is IOException && e !is JmException) throw e
 
                 if (domain != null) {
@@ -778,17 +842,151 @@ abstract class AbstractJmClient(
         throw JmRetryExhaustedException("请求重试全部失败: [$urlOrPath], $tried", errors)
     }
 
+    private suspend fun <T> executeHedged(
+        urlOrPath: String,
+        reqPath: String,
+        candidates: List<String>,
+        isImageTarget: Boolean,
+        isImage: Boolean,
+        headers: Map<String, String>,
+        queryParams: Map<String, String>,
+        effectiveCookies: Map<String, String>,
+        followRedirects: Boolean,
+        maxRetry: Int,
+        timeoutProfile: JmTimeoutProfile,
+        decoder: (JmHttpResponse) -> T,
+    ): Pair<JmHttpResponse, T> {
+        val hedgeDelayMs = if (isImageTarget) config.hedgeImageDelayMs else config.hedgeApiDelayMs
+        val maxAttempts = maxRetry + 1
+        val errors = ArrayList<RetryAttemptError>()
+        val triedDomains = LinkedHashSet<String>()
+
+        return coroutineScope {
+            val channel = Channel<AttemptOutcome<T>>(Channel.UNLIMITED)
+            val activeJobs = ArrayList<kotlinx.coroutines.Job>()
+            var attemptsStarted = 0
+            var hedgesUsed = 0
+            var inFlight = 0
+
+            fun cancelAllActive() {
+                for (job in activeJobs) {
+                    if (job.isActive) job.cancel()
+                }
+                activeJobs.clear()
+            }
+
+            fun launchDomainAttempt(domain: String) {
+                val retryIndex = attemptsStarted
+                attemptsStarted++
+                inFlight++
+                triedDomains.add(domain)
+                val reqUrl = JmTextParser.formatUrl(reqPath, domain)
+                val reqHeaders = prepareHeadersForRequest(headers, domain, isImage)
+                val job = launch {
+                    val startNs = System.nanoTime()
+                    try {
+                        val resp = transport.execute(
+                            JmHttpRequest(
+                                url = reqUrl,
+                                method = JmHttpRequest.Method.GET,
+                                headers = reqHeaders,
+                                queryParams = queryParams,
+                                cookies = effectiveCookies,
+                                followRedirects = followRedirects,
+                                timeoutProfile = timeoutProfile,
+                            )
+                        )
+                        val decoded = decoder(resp)
+                        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+                        val latencyMetric = resp.ttfbMs ?: elapsedMs
+                        recordDomainResult(domain, latencyMetric, isImageTarget, success = true)
+                        channel.trySend(AttemptOutcome.Success(resp, decoded))
+                    } catch (e: JmAuthExpiredException) {
+                        channel.trySend(AttemptOutcome.Fatal(e))
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        if (e !is IOException && e !is JmException) {
+                            channel.trySend(AttemptOutcome.Fatal(e))
+                        } else {
+                            recordDomainResult(domain, latencyMs = null, isImage = isImageTarget, success = false)
+                            channel.trySend(
+                                AttemptOutcome.Failure(
+                                    RetryAttemptError(domain = domain, url = reqUrl, retryIndex = retryIndex, error = e)
+                                )
+                            )
+                        }
+                    }
+                }
+                activeJobs.add(job)
+            }
+
+            val primaryDomain = domainRouter.selectDomain(candidates, isImage = isImageTarget)
+            launchDomainAttempt(primaryDomain)
+
+            while (inFlight > 0) {
+                val canHedge = hedgesUsed < config.maxHedgesPerRequest &&
+                    attemptsStarted < maxAttempts &&
+                    inFlight == 1 &&
+                    domainRouter.selectAlternateDomain(candidates, isImageTarget, triedDomains) != null
+
+                val outcome = if (canHedge) {
+                    withTimeoutOrNull(hedgeDelayMs) { channel.receive() }
+                } else {
+                    channel.receive()
+                }
+
+                if (outcome == null) {
+                    val alternate = domainRouter.selectAlternateDomain(candidates, isImageTarget, triedDomains)
+                    if (alternate != null && attemptsStarted < maxAttempts) {
+                        hedgesUsed++
+                        launchDomainAttempt(alternate)
+                    }
+                    continue
+                }
+
+                inFlight--
+                when (outcome) {
+                    is AttemptOutcome.Success -> {
+                        cancelAllActive()
+                        return@coroutineScope outcome.response to outcome.decoded
+                    }
+                    is AttemptOutcome.Fatal -> {
+                        cancelAllActive()
+                        throw outcome.error
+                    }
+                    is AttemptOutcome.Failure -> {
+                        errors.add(outcome.error)
+                        if (inFlight == 0 && attemptsStarted < maxAttempts) {
+                            val nextDomain = domainRouter.selectDomain(
+                                candidates = candidates,
+                                isImage = isImageTarget,
+                                exclude = triedDomains,
+                            )
+                            launchDomainAttempt(nextDomain)
+                        }
+                    }
+                }
+            }
+
+            val tried = errors.mapNotNull { it.domain }.distinct().ifEmpty { getDomainList() }
+            throw JmRetryExhaustedException("请求重试全部失败: [$urlOrPath], $tried", errors)
+        }
+    }
+
     override suspend fun fetchImageBytes(imageUrl: String): ByteArray {
         ensureInitialized()
         val imageHeaders = if (isApiClient) {
             JmConstants.APP_HEADERS_TEMPLATE + JmConstants.APP_HEADERS_IMAGE
         } else {
-            JmConstants.newHtmlHeaders()
+            val refererDomain = getDomainList().firstOrNull() ?: "18comic.vip"
+            JmConstants.newHtmlImageHeaders(refererDomain)
         }
         val resp = executeWithRetry(
             urlOrPath = imageUrl,
             headers = imageHeaders,
             isImage = true,
+            timeoutProfile = JmTimeoutProfile.IMAGE,
         )
         requireImageSuccess(resp)
         return resp.bodyBytes

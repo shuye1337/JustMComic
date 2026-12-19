@@ -106,7 +106,7 @@ class AlbumDetailViewModel(
         startPageProvider = { 1 },
         itemKey = { it.commentId },
         onError = clientManager::handleAuthExceptionIfNeeded,
-    ) { page ->
+    ) { page, _ ->
         val res = clientManager.currentClient().albumComments(
             jmId = albumId,
             page = page,
@@ -134,7 +134,10 @@ class AlbumDetailViewModel(
         )
         viewModelScope.launch {
             try {
-                val detail = clientManager.currentClient().getAlbumDetail(albumId)
+                val detail = clientManager.currentClient().getAlbumDetail(
+                    albumId = albumId,
+                    forceRefresh = showRefreshing,
+                )
                 _state.value = _state.value.copy(
                     album = detail,
                     isLoading = false,

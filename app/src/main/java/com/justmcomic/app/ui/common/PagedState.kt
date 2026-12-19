@@ -35,7 +35,7 @@ class PagedListController<T>(
     private val startPageProvider: () -> Int = { 1 },
     private val itemKey: (T) -> String,
     private val onError: (Throwable) -> Unit = {},
-    private val loader: suspend (page: Int) -> PagedPageResult<T>,
+    private val loader: suspend (page: Int, forceRefresh: Boolean) -> PagedPageResult<T>,
 ) {
     private val _state = MutableStateFlow(PagedUiState<T>())
     val state: StateFlow<PagedUiState<T>> = _state.asStateFlow()
@@ -53,6 +53,7 @@ class PagedListController<T>(
         activeJob?.cancel()
         val firstPage = startPageProvider()
         val existingItems = _state.value.items
+        val forceRefresh = showRefreshing || existingItems.isNotEmpty()
         _state.value = _state.value.copy(
             isInitialLoading = existingItems.isEmpty(),
             isRefreshing = showRefreshing && existingItems.isNotEmpty(),
@@ -63,7 +64,7 @@ class PagedListController<T>(
         )
         activeJob = scope.launch {
             try {
-                val res = loader(firstPage)
+                val res = loader(firstPage, forceRefresh)
                 _state.value = PagedUiState(
                     items = res.items.distinctBy(itemKey),
                     isInitialLoading = false,
@@ -88,7 +89,7 @@ class PagedListController<T>(
         }
     }
 
-    fun resetAndLoad() {
+    fun resetAndLoad(forceRefresh: Boolean = false) {
         activeJob?.cancel()
         val firstPage = startPageProvider()
         _state.value = PagedUiState(
@@ -97,7 +98,7 @@ class PagedListController<T>(
         )
         activeJob = scope.launch {
             try {
-                val res = loader(firstPage)
+                val res = loader(firstPage, forceRefresh)
                 _state.value = PagedUiState(
                     items = res.items.distinctBy(itemKey),
                     isInitialLoading = false,
@@ -125,7 +126,7 @@ class PagedListController<T>(
         _state.value = cur.copy(isLoadingMore = true, loadMoreError = null)
         activeJob = scope.launch {
             try {
-                val res = loader(pageToLoad)
+                val res = loader(pageToLoad, false)
                 val merged = (_state.value.items + res.items).distinctBy(itemKey)
                 val addedNew = merged.size > _state.value.items.size
                 _state.value = _state.value.copy(

@@ -7,6 +7,7 @@ import coil.ImageLoader
 import com.justmcomic.app.data.download.OfflineDownloadManager
 import com.justmcomic.app.data.model.AppSettings
 import com.justmcomic.app.data.model.ClientProtocolMode
+import com.justmcomic.app.data.model.NetworkDispatchMode
 import com.justmcomic.app.data.model.ProxyType
 import com.justmcomic.app.data.model.ReaderMode
 import com.justmcomic.app.data.model.ThemeMode
@@ -85,6 +86,20 @@ class SettingsViewModel(
         refreshRuntimeInfo()
         _toastEvent.tryEmit(
             if (mode == ClientProtocolMode.API) "已切换至移动端加密 API" else "已切换至网页端 HTML"
+        )
+    }
+
+    fun setNetworkDispatchMode(mode: NetworkDispatchMode) {
+        if (settingsRepository.current.networkDispatchMode == mode) return
+        settingsRepository.update { it.copy(networkDispatchMode = mode) }
+        clientManager.rebuildClient()
+        refreshRuntimeInfo()
+        _toastEvent.tryEmit(
+            if (mode == NetworkDispatchMode.BALANCED_HEDGED) {
+                "已切换至智能竞速模式（慢节点自动对冲）"
+            } else {
+                "已切换至传统顺序模式"
+            }
         )
     }
 

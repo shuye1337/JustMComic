@@ -61,7 +61,7 @@ class BookshelfViewModel(
         startPageProvider = { 1 },
         itemKey = { it.id },
         onError = clientManager::handleAuthExceptionIfNeeded,
-    ) { page ->
+    ) { page, _ ->
         val user = authSessionRepository.current
             ?: throw IllegalStateException("请先登录账号")
         val res = clientManager.currentClient().favoriteFolder(
@@ -85,7 +85,7 @@ class BookshelfViewModel(
         startPageProvider = { 1 },
         itemKey = { it.id },
         onError = clientManager::handleAuthExceptionIfNeeded,
-    ) { page ->
+    ) { page, _ ->
         val user = authSessionRepository.current
             ?: throw IllegalStateException("请先登录账号")
         val res = clientManager.currentClient().albumTracking(

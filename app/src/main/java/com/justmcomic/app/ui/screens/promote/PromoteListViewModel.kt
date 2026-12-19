@@ -27,8 +27,8 @@ class PromoteListViewModel(
         startPageProvider = { if (clientManager.isApiMode) 0 else 1 },
         itemKey = { it.id },
         onError = clientManager::handleAuthExceptionIfNeeded,
-    ) { page ->
-        val res = clientManager.currentClient().getPromoteList(promoteId, page)
+    ) { page, forceRefresh ->
+        val res = clientManager.currentClient().getPromoteList(promoteId, page, forceRefresh = forceRefresh)
         val zeroBased = clientManager.isApiMode
         val hasMore = if (zeroBased) {
             (res.pageNumber + 1) < res.pageCount || (res.total <= res.items.size && res.items.size >= res.pageSize)

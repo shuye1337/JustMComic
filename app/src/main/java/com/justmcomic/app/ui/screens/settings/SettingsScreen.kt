@@ -60,6 +60,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.justmcomic.app.data.model.ClientProtocolMode
+import com.justmcomic.app.data.model.NetworkDispatchMode
 import com.justmcomic.app.data.model.ProxyType
 import com.justmcomic.app.data.model.ReaderMode
 import com.justmcomic.app.data.model.ThemeMode
@@ -134,6 +135,39 @@ fun SettingsScreen(
                                 }
                             }
                         }
+                    }
+
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text("请求调度策略", style = MaterialTheme.typography.labelLarge)
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            NetworkDispatchMode.entries.forEachIndexed { idx, mode ->
+                                SegmentedButton(
+                                    selected = settings.networkDispatchMode == mode,
+                                    onClick = { viewModel.setNetworkDispatchMode(mode) },
+                                    shape = SegmentedButtonDefaults.itemShape(idx, NetworkDispatchMode.entries.size),
+                                ) {
+                                    Text(
+                                        if (mode == NetworkDispatchMode.BALANCED_HEDGED) {
+                                            "智能竞速 (推荐)"
+                                        } else {
+                                            "传统顺序"
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            text = if (settings.networkDispatchMode == NetworkDispatchMode.BALANCED_HEDGED) {
+                                "探测并发竞速；幂等 GET 超过阈值 (API 1.5s / 图片 3s) 时自动向次优节点对冲 1 次，写操作绝不对冲"
+                            } else {
+                                "保留原有单路顺序失败切换，不发送备用对冲请求"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
 
                     ListItem(

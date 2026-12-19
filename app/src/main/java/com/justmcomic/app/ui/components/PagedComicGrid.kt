@@ -47,7 +47,7 @@ fun PagedComicGrid(
             val layoutInfo = gridState.layoutInfo
             val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
             val totalItems = layoutInfo.totalItemsCount
-            totalItems > 0 && lastVisible >= totalItems - 6 && state.hasMore && !state.isLoadingMore
+            totalItems > 0 && lastVisible >= totalItems - 15 && state.hasMore && !state.isLoadingMore
         }
     }
 

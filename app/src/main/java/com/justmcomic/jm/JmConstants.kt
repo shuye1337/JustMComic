@@ -105,6 +105,26 @@ enum class JmSerializationType(val value: String) {
 }
 
 /**
+ * Timeout profiles matched to request type so dead probes fail fast while large images never stall prematurely.
+ */
+enum class JmTimeoutProfile {
+    PROBE,
+    API,
+    IMAGE,
+}
+
+/**
+ * Request dispatch strategy across candidate domains.
+ */
+enum class JmDispatchMode {
+    /** Probe racing plus staggered backup hedging on slow idempotent GET requests. */
+    BALANCED_HEDGED,
+
+    /** Original sequential failover without speculative hedging requests. */
+    LEGACY_SEQUENTIAL,
+}
+
+/**
  * Protocol, crypto, and fallback domain constants aligned with JMComic-Crawler-Python 2.7.15.
  */
 object JmConstants {
@@ -243,6 +263,20 @@ object JmConstants {
         headers["referer"] = "$PROTOCOL_HTTPS$domain"
         return headers
     }
+
+    fun newHtmlImageHeaders(refererDomain: String = "18comic.vip"): Map<String, String> = mapOf(
+        "accept" to "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "accept-language" to "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+        "referer" to "$PROTOCOL_HTTPS$refererDomain/",
+        "sec-ch-ua" to "\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\", \"Not-A.Brand\";v=\"99\"",
+        "sec-ch-ua-mobile" to "?0",
+        "sec-ch-ua-platform" to "\"Windows\"",
+        "sec-fetch-dest" to "image",
+        "sec-fetch-mode" to "no-cors",
+        "sec-fetch-site" to "cross-site",
+        "user-agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/124.0.0.0 Safari/537.36",
+    )
 }
 
 /**
@@ -251,6 +285,16 @@ object JmConstants {
 data class JmClientConfig(
     val retryTimes: Int = 5,
     val timeoutSeconds: Long = 30L,
+    val connectTimeoutSeconds: Long = 8L,
+    val probeTimeoutSeconds: Long = 5L,
+    val apiReadTimeoutSeconds: Long = 15L,
+    val imageReadTimeoutSeconds: Long = 25L,
+    val dispatchMode: JmDispatchMode = JmDispatchMode.LEGACY_SEQUENTIAL,
+    val hedgeApiDelayMs: Long = 1500L,
+    val hedgeImageDelayMs: Long = 3000L,
+    val maxHedgesPerRequest: Int = 1,
+    val imageTopK: Int = 3,
+    val cacheMaxEntries: Int = 200,
     val enableCache: Boolean = false,
     val useFixedTimestamp: Boolean = true,
     val autoUpdateDomain: Boolean = true,
@@ -269,5 +313,14 @@ data class JmClientConfig(
     init {
         require(retryTimes >= 0) { "retryTimes must be >= 0, got $retryTimes" }
         require(timeoutSeconds > 0) { "timeoutSeconds must be > 0, got $timeoutSeconds" }
+        require(connectTimeoutSeconds > 0) { "connectTimeoutSeconds must be > 0, got $connectTimeoutSeconds" }
+        require(probeTimeoutSeconds > 0) { "probeTimeoutSeconds must be > 0, got $probeTimeoutSeconds" }
+        require(apiReadTimeoutSeconds > 0) { "apiReadTimeoutSeconds must be > 0, got $apiReadTimeoutSeconds" }
+        require(imageReadTimeoutSeconds > 0) { "imageReadTimeoutSeconds must be > 0, got $imageReadTimeoutSeconds" }
+        require(hedgeApiDelayMs >= 0) { "hedgeApiDelayMs must be >= 0, got $hedgeApiDelayMs" }
+        require(hedgeImageDelayMs >= 0) { "hedgeImageDelayMs must be >= 0, got $hedgeImageDelayMs" }
+        require(maxHedgesPerRequest >= 0) { "maxHedgesPerRequest must be >= 0, got $maxHedgesPerRequest" }
+        require(imageTopK >= 1) { "imageTopK must be >= 1, got $imageTopK" }
+        require(cacheMaxEntries >= 1) { "cacheMaxEntries must be >= 1, got $cacheMaxEntries" }
     }
 }

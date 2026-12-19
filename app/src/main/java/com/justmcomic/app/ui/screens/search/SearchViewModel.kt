@@ -14,6 +14,8 @@ import com.justmcomic.jm.JmCategory
 import com.justmcomic.jm.JmOrderBy
 import com.justmcomic.jm.JmSearchTarget
 import com.justmcomic.jm.JmTimeRange
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -75,12 +77,14 @@ class SearchViewModel(
         .map { SearchQueryParser.extractDirectAlbumId(it) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, SearchQueryParser.extractDirectAlbumId(initialQuery))
 
+    private var filterDebounceJob: Job? = null
+
     val resultsController = PagedListController<JmAlbumSummary>(
         scope = viewModelScope,
         startPageProvider = { 1 },
         itemKey = { it.id },
         onError = clientManager::handleAuthExceptionIfNeeded,
-    ) { page ->
+    ) { page, forceRefresh ->
         val q = _submittedQuery.value
         val f = _filter.value
         val res = clientManager.currentClient().search(
@@ -93,6 +97,7 @@ class SearchViewModel(
             subCategory = f.subCategory,
             year = f.year,
             month = f.month,
+            forceRefresh = forceRefresh,
         )
         if (page == 1 && res.isSingleAlbum && res.singleAlbum != null) {
             _directAlbumEvent.tryEmit(res.singleAlbum.albumId)
@@ -172,9 +177,17 @@ class SearchViewModel(
         if (next != _filter.value) {
             _filter.value = next
             if (_hasSubmitted.value && _submittedQuery.value.isNotBlank()) {
-                resultsController.resetAndLoad()
+                filterDebounceJob?.cancel()
+                filterDebounceJob = viewModelScope.launch {
+                    delay(FILTER_DEBOUNCE_MS)
+                    resultsController.resetAndLoad()
+                }
             }
         }
+    }
+
+    companion object {
+        private const val FILTER_DEBOUNCE_MS = 150L
     }
 
     fun deleteHistoryItem(query: String) {

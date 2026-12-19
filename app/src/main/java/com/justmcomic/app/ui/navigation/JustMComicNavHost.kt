@@ -354,6 +354,9 @@ fun JustMComicNavHost(
                                     readingHistoryRepository = container.readingHistoryRepository,
                                     offlineDownloadManager = container.offlineDownloadManager,
                                     imageLoader = container.imageLoader,
+                                    imageDiskStore = container.imageDiskStore,
+                                    networkMonitor = container.networkMonitor,
+                                    priorityGate = container.readerPriorityGate,
                                 )
                             },
                         )

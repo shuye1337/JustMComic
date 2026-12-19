@@ -3,6 +3,8 @@ package com.justmcomic.jm
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -10,6 +12,8 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.net.Proxy
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
 import java.util.zip.InflaterInputStream
@@ -27,6 +31,7 @@ data class JmHttpRequest(
     val formBody: Map<String, String> = emptyMap(),
     val cookies: Map<String, String> = emptyMap(),
     val followRedirects: Boolean = true,
+    val timeoutProfile: JmTimeoutProfile = JmTimeoutProfile.API,
 ) {
     enum class Method { GET, POST }
 }
@@ -41,6 +46,7 @@ data class JmHttpResponse(
     val headers: Map<String, List<String>> = emptyMap(),
     val cookies: Map<String, String> = emptyMap(),
     val redirectCount: Int = 0,
+    val ttfbMs: Long? = null,
 ) {
     val bodyText: String by lazy(LazyThreadSafetyMode.NONE) {
         String(bodyBytes, Charsets.UTF_8)
@@ -57,7 +63,8 @@ data class JmHttpResponse(
             bodyBytes.contentEquals(other.bodyBytes) &&
             headers == other.headers &&
             cookies == other.cookies &&
-            redirectCount == other.redirectCount
+            redirectCount == other.redirectCount &&
+            ttfbMs == other.ttfbMs
     }
 
     override fun hashCode(): Int {
@@ -67,7 +74,42 @@ data class JmHttpResponse(
         result = 31 * result + headers.hashCode()
         result = 31 * result + cookies.hashCode()
         result = 31 * result + redirectCount
+        result = 31 * result + (ttfbMs?.hashCode() ?: 0)
         return result
+    }
+}
+
+/**
+ * Process-wide shared OkHttp pool so client rebuilds preserve HTTP/2 & TLS connections
+ * and allow higher per-host image concurrency across the reader and grids.
+ */
+object OkHttpClientPool {
+    private val sharedConnectionPool = ConnectionPool(
+        maxIdleConnections = 16,
+        keepAliveDuration = 5,
+        timeUnit = TimeUnit.MINUTES,
+    )
+
+    private val sharedDispatcher = Dispatcher().apply {
+        maxRequests = 64
+        maxRequestsPerHost = 12
+    }
+
+    private val baseClient: OkHttpClient = OkHttpClient.Builder()
+        .connectionPool(sharedConnectionPool)
+        .dispatcher(sharedDispatcher)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    private val proxyClients = ConcurrentHashMap<Proxy, OkHttpClient>()
+
+    fun clientForProxy(proxy: Proxy?): OkHttpClient {
+        if (proxy == null || proxy == Proxy.NO_PROXY) return baseClient
+        return proxyClients.computeIfAbsent(proxy) { targetProxy ->
+            baseClient.newBuilder()
+                .proxy(targetProxy)
+                .build()
+        }
     }
 }
 
@@ -87,12 +129,65 @@ class OkHttpTransport(
     config: JmClientConfig = JmClientConfig(),
 ) : JmHttpTransport {
 
-    private val redirectClient: OkHttpClient = (baseClient?.newBuilder() ?: OkHttpClient.Builder())
-        .connectTimeout(config.timeoutSeconds, TimeUnit.SECONDS)
-        .readTimeout(config.timeoutSeconds, TimeUnit.SECONDS)
-        .writeTimeout(config.timeoutSeconds, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
+    private val rootClient: OkHttpClient = baseClient ?: OkHttpClientPool.clientForProxy(config.proxy)
+
+    private val probeRedirectClient: OkHttpClient = buildProfileClient(
+        rootClient = rootClient,
+        config = config,
+        connectSeconds = config.connectTimeoutSeconds.coerceAtMost(config.probeTimeoutSeconds),
+        readSeconds = config.probeTimeoutSeconds,
+        writeSeconds = config.probeTimeoutSeconds,
+        callTimeoutSeconds = config.probeTimeoutSeconds + 1L,
+        followRedirects = true,
+    )
+    private val probeNoRedirectClient: OkHttpClient = probeRedirectClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    private val apiRedirectClient: OkHttpClient = buildProfileClient(
+        rootClient = rootClient,
+        config = config,
+        connectSeconds = config.connectTimeoutSeconds,
+        readSeconds = config.apiReadTimeoutSeconds,
+        writeSeconds = config.apiReadTimeoutSeconds,
+        callTimeoutSeconds = 0L,
+        followRedirects = true,
+    )
+    private val apiNoRedirectClient: OkHttpClient = apiRedirectClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    private val imageRedirectClient: OkHttpClient = buildProfileClient(
+        rootClient = rootClient,
+        config = config,
+        connectSeconds = config.connectTimeoutSeconds,
+        readSeconds = config.imageReadTimeoutSeconds,
+        writeSeconds = config.apiReadTimeoutSeconds,
+        callTimeoutSeconds = 0L,
+        followRedirects = true,
+    )
+    private val imageNoRedirectClient: OkHttpClient = imageRedirectClient.newBuilder()
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .build()
+
+    private fun buildProfileClient(
+        rootClient: OkHttpClient,
+        config: JmClientConfig,
+        connectSeconds: Long,
+        readSeconds: Long,
+        writeSeconds: Long,
+        callTimeoutSeconds: Long,
+        followRedirects: Boolean,
+    ): OkHttpClient = rootClient.newBuilder()
+        .connectTimeout(connectSeconds, TimeUnit.SECONDS)
+        .readTimeout(readSeconds, TimeUnit.SECONDS)
+        .writeTimeout(writeSeconds, TimeUnit.SECONDS)
+        .callTimeout(callTimeoutSeconds, TimeUnit.SECONDS)
+        .followRedirects(followRedirects)
+        .followSslRedirects(followRedirects)
         .apply {
             if (config.proxy != null) {
                 proxy(config.proxy)
@@ -100,10 +195,12 @@ class OkHttpTransport(
         }
         .build()
 
-    private val noRedirectClient: OkHttpClient = redirectClient.newBuilder()
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .build()
+    private fun selectClient(profile: JmTimeoutProfile, followRedirects: Boolean): OkHttpClient =
+        when (profile) {
+            JmTimeoutProfile.PROBE -> if (followRedirects) probeRedirectClient else probeNoRedirectClient
+            JmTimeoutProfile.API -> if (followRedirects) apiRedirectClient else apiNoRedirectClient
+            JmTimeoutProfile.IMAGE -> if (followRedirects) imageRedirectClient else imageNoRedirectClient
+        }
 
     override suspend fun execute(request: JmHttpRequest): JmHttpResponse {
         val urlBuilder = request.url.toHttpUrl().newBuilder()
@@ -133,8 +230,9 @@ class OkHttpTransport(
             }
         }
 
-        val client = if (request.followRedirects) redirectClient else noRedirectClient
+        val client = selectClient(request.timeoutProfile, request.followRedirects)
         val call = client.newCall(okReqBuilder.build())
+        val startNs = System.nanoTime()
 
         return suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { call.cancel() }
@@ -146,6 +244,7 @@ class OkHttpTransport(
                 }
 
                 override fun onResponse(call: Call, response: Response) {
+                    val ttfbMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
                     response.use { resp ->
                         try {
                             val rawBytes = resp.body.bytes()
@@ -168,6 +267,7 @@ class OkHttpTransport(
                                 headers = headerMap,
                                 cookies = parsedCookies,
                                 redirectCount = redirects,
+                                ttfbMs = ttfbMs,
                             )
                             if (cont.isActive) {
                                 cont.resume(result)

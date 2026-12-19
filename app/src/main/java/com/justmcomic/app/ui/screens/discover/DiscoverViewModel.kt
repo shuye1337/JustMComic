@@ -111,13 +111,13 @@ class DiscoverViewModel(
         startPageProvider = { 1 },
         itemKey = { it.id },
         onError = clientManager::handleAuthExceptionIfNeeded,
-    ) { page ->
+    ) { page, forceRefresh ->
         val filter = _rankingFilter.value
         val client = clientManager.currentClient()
         val res = when (filter.period) {
-            RankingPeriod.DAY -> client.dayRanking(page, filter.category)
-            RankingPeriod.WEEK -> client.weekRanking(page, filter.category)
-            RankingPeriod.MONTH -> client.monthRanking(page, filter.category)
+            RankingPeriod.DAY -> client.dayRanking(page, filter.category, forceRefresh = forceRefresh)
+            RankingPeriod.WEEK -> client.weekRanking(page, filter.category, forceRefresh = forceRefresh)
+            RankingPeriod.MONTH -> client.monthRanking(page, filter.category, forceRefresh = forceRefresh)
         }
         PagedPageResult(
             items = res.items,
@@ -131,7 +131,7 @@ class DiscoverViewModel(
         startPageProvider = { 1 },
         itemKey = { it.id },
         onError = clientManager::handleAuthExceptionIfNeeded,
-    ) { page ->
+    ) { page, forceRefresh ->
         val filter = _categoryFilter.value
         val res = clientManager.currentClient().categoriesFilter(
             page = page,
@@ -139,6 +139,7 @@ class DiscoverViewModel(
             category = filter.category,
             orderBy = filter.orderBy,
             subCategory = filter.subCategory,
+            forceRefresh = forceRefresh,
         )
         PagedPageResult(
             items = res.items,
@@ -152,12 +153,13 @@ class DiscoverViewModel(
         startPageProvider = { 1 },
         itemKey = { it.id },
         onError = clientManager::handleAuthExceptionIfNeeded,
-    ) { page ->
+    ) { page, forceRefresh ->
         val filter = _serializationFilter.value
         val res = clientManager.currentClient().getSerialization(
             type = filter.type,
             date = filter.day,
             page = page,
+            forceRefresh = forceRefresh,
         )
         res.toPagedResult()
     }
@@ -167,8 +169,8 @@ class DiscoverViewModel(
         startPageProvider = { if (clientManager.isApiMode) 0 else 1 },
         itemKey = { it.id },
         onError = clientManager::handleAuthExceptionIfNeeded,
-    ) { page ->
-        val res = clientManager.currentClient().getLatestComics(page)
+    ) { page, forceRefresh ->
+        val res = clientManager.currentClient().getLatestComics(page, forceRefresh = forceRefresh)
         res.toPagedResult()
     }
 
@@ -177,12 +179,13 @@ class DiscoverViewModel(
         startPageProvider = { 1 },
         itemKey = { it.id },
         onError = clientManager::handleAuthExceptionIfNeeded,
-    ) { page ->
+    ) { page, forceRefresh ->
         val wf = _weekFilter.value
         val res = clientManager.currentClient().weekFilter(
             categoryId = wf.selectedCategoryId,
             weekType = wf.selectedType,
             page = page,
+            forceRefresh = forceRefresh,
         )
         PagedPageResult(
             items = res.items,
@@ -264,10 +267,11 @@ class DiscoverViewModel(
             try {
                 val client = clientManager.currentClient()
                 val (home, tags) = coroutineScope {
-                    val homeDeferred = async { client.getHomePromote() }
-                    val tagsDeferred = async { runCatching { client.getHotTags() }.getOrDefault(emptyList()) }
+                    val homeDeferred = async { client.getHomePromote(forceRefresh = showRefreshing) }
+                    val tagsDeferred = async { runCatching { client.getHotTags(forceRefresh = showRefreshing) }.getOrDefault(emptyList()) }
                     homeDeferred.await() to tagsDeferred.await()
                 }
+                clientManager.persistRoutes(client)
                 val mergedTags = tags.ifEmpty { home.hotTags }
                 val filteredHome = home.copy(
                     sections = home.sections.filterNot { it.type.equals("library", ignoreCase = true) },

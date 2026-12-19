@@ -41,7 +41,7 @@ class ForumViewModel(
         startPageProvider = { 1 },
         itemKey = { it.commentId },
         onError = clientManager::handleAuthExceptionIfNeeded,
-    ) { page ->
+    ) { page, _ ->
         val res = clientManager.currentClient().forumComments(page = page)
         val hasMore = res.pageCount?.let { page < it } ?: res.comments.isNotEmpty()
         PagedPageResult(

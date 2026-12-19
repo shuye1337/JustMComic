@@ -21,7 +21,7 @@ class PagedListControllerTest {
             scope = this,
             startPageProvider = { 0 },
             itemKey = { it },
-        ) { page ->
+        ) { page, _ ->
             when (page) {
                 0 -> PagedPageResult(items = listOf("a", "b"), hasMore = true, total = 3)
                 1 -> PagedPageResult(items = listOf("b", "c"), hasMore = false, total = 3)
@@ -46,11 +46,13 @@ class PagedListControllerTest {
     @Test
     fun `initial failure populates initialError and retry recovers`() = runTest {
         var shouldFail = true
+        val refreshFlags = mutableListOf<Boolean>()
         val controller = PagedListController<String>(
             scope = this,
             startPageProvider = { 1 },
             itemKey = { it },
-        ) { page ->
+        ) { page, forceRefresh ->
+            refreshFlags.add(forceRefresh)
             if (shouldFail) throw RuntimeException("network down")
             PagedPageResult(items = listOf("item-$page"), hasMore = false, total = 1)
         }
@@ -67,5 +69,6 @@ class PagedListControllerTest {
 
         assertNull(controller.state.value.initialError)
         assertEquals(listOf("item-1"), controller.state.value.items)
+        assertEquals(listOf(false, true), refreshFlags)
     }
 }
