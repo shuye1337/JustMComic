@@ -57,6 +57,7 @@ data class AppSettings(
     val showReaderStatusHud: Boolean = true,
     val readerBrightness: Float = -1f,
     val networkDispatchMode: NetworkDispatchMode = NetworkDispatchMode.BALANCED_HEDGED,
+    val hasAcceptedDisclaimer: Boolean = false,
 ) {
     fun toJavaProxy(): Proxy? {
         if (proxyType == ProxyType.DIRECT) return null
