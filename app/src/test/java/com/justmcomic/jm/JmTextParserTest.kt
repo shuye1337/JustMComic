@@ -615,4 +615,67 @@ class JmTextParserTest {
         assertEquals("第一章 啟程", chapter.title)
         assertEquals(listOf("勇者出發了。", "天氣晴朗。"), chapter.paragraphs)
     }
+
+    @Test
+    fun `parseApiNovelChapter and parseApiNovelDetail decode full HTML5 entities and win1252 refs`() {
+        val novelJson = JmTextParser.tryParseJsonObject(
+            """
+            {
+              "id": "9901",
+              "name": "&ldquo;勇者&rdquo;的&hellip;物語 &amp; 續",
+              "author": "A&middot;B",
+              "images": "/media/novels/9901.jpg",
+              "description": "<p>&emsp;&emsp;&lsquo;測試&rsquo;&mdash;100&deg;C &times; &frac12; &sup2; &hearts; &#147;引用&#148; &#133;</p><p>&nbsp;</p><p>第二行 &copy; 2026</p>",
+              "serial_status": "Ongoing",
+              "total_views": "10",
+              "likes": "2",
+              "tags": ["&laquo;奇幻&raquo;"],
+              "series": [
+                {"id": "1", "NCID": "nc_1", "title": "序章&mdash;&ldquo;開始&rdquo;", "sort": "1"}
+              ],
+              "related_list": [
+                {"id": "9902", "name": "相關&hellip;作", "author": "C&ndash;D", "image": "/media/novels/9902.jpg"}
+              ]
+            }
+            """.trimIndent()
+        )
+        val novel = JmTextParser.parseApiNovelDetail(novelJson)
+        assertEquals("“勇者”的…物語 & 續", novel.title)
+        assertEquals("A·B", novel.author)
+        assertEquals(
+            "‘測試’—100°C × ½ ² ♥ “引用” …\n\n第二行 © 2026",
+            novel.description,
+        )
+        assertEquals(listOf("«奇幻»"), novel.tags)
+        assertEquals("序章—“開始”", novel.chapters[0].title)
+        assertEquals("相關…作", novel.relatedList[0].name)
+        assertEquals("C–D", novel.relatedList[0].author)
+
+        val chapterJson = JmTextParser.tryParseJsonObject(
+            """
+            {
+              "name": "第1章 &ldquo;黎明&rdquo;&hellip;",
+              "content": "<p>&nbsp;</p><p>&ldquo;你聽到了嗎&hellip;？&rdquo;&mdash;&mdash;她低聲說。</p><p>&lsquo;沒事&rsquo;，&yen;100 &plusmn; 5 &rarr; OK &amp; &lt;tag&gt; &ensp;&emsp; &bull; &#150; &#151; &#x2665;</p>"
+            }
+            """.trimIndent()
+        )
+        val chapter = JmTextParser.parseApiNovelChapter("nc_1", chapterJson)
+        assertEquals("第1章 “黎明”…", chapter.title)
+        assertEquals(
+            listOf(
+                "“你聽到了嗎…？”——她低聲說。",
+                "‘沒事’，¥100 ± 5 → OK & <tag> \u2002\u2003 • – — ♥",
+            ),
+            chapter.paragraphs,
+        )
+    }
+
+    @Test
+    fun `htmlToPlainText preserves case-sensitive entities and avoids double decoding`() {
+        assertEquals("À à © ©", JmTextParser.htmlToPlainText("&Agrave; &agrave; &copy; &COPY;"))
+        assertEquals("&lt;script&gt;", JmTextParser.htmlToPlainText("&amp;lt;script&amp;gt;"))
+        assertEquals("unknown &notarealentity;", JmTextParser.htmlToPlainText("unknown &notarealentity;"))
+        assertEquals("a\nb", JmTextParser.htmlToPlainText("a<br/>b"))
+        assertEquals(listOf("第一段", "裸文本"), JmTextParser.splitHtmlParagraphs("<p>第一段</p>裸文本"))
+    }
 }

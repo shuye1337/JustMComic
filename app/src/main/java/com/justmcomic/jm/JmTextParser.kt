@@ -1103,9 +1103,7 @@ object JmTextParser {
     fun parseApiNovelDetail(data: JsonObject): JmNovelDetail {
         val novelId = data.str("id")
         val rawDesc = data.str("description")
-        val description = htmlToPlainText(rawDesc).lines()
-            .joinToString("\n") { it.trim() }
-            .trim()
+        val description = splitHtmlParagraphs(rawDesc).joinToString("\n\n")
         val seriesArr = data["series"] as? JsonArray ?: JsonArray(emptyList())
         val chapters = seriesArr.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
@@ -1114,7 +1112,7 @@ object JmTextParser {
             JmNovelChapter(
                 id = obj.str("id"),
                 ncid = ncid,
-                title = obj.str("title").ifEmpty { obj.str("name") }.trim(),
+                title = unescapeHtmlEntities(obj.str("title").ifEmpty { obj.str("name") }).trim(),
                 sort = obj.int("sort", 0),
                 needBuy = obj.bool("is_need_buy_nc", false),
                 isBuyOk = obj.bool("is_buy_ok", false),
@@ -1128,9 +1126,9 @@ object JmTextParser {
             if (rid.isEmpty()) return@mapNotNull null
             JmRelatedAlbum(
                 id = rid,
-                name = obj.str("name").ifEmpty { obj.str("title") },
-                author = obj.str("author"),
-                description = obj.str("description"),
+                name = unescapeHtmlEntities(obj.str("name").ifEmpty { obj.str("title") }).trim(),
+                author = unescapeHtmlEntities(obj.str("author")).trim(),
+                description = splitHtmlParagraphs(obj.str("description")).joinToString("\n"),
                 image = obj.str("image"),
             )
         }
@@ -1142,8 +1140,8 @@ object JmTextParser {
         val updateTime = rawUpdate.toLongOrNull()?.let { formatDateYmd(it) } ?: rawUpdate
         return JmNovelDetail(
             novelId = novelId,
-            title = data.str("name").ifEmpty { data.str("title") }.trim(),
-            author = data.str("author").trim(),
+            title = unescapeHtmlEntities(data.str("name").ifEmpty { data.str("title") }).trim(),
+            author = unescapeHtmlEntities(data.str("author")).trim(),
             coverPath = data.str("images").ifEmpty { data.str("image") }.trim(),
             description = description,
             serialStatus = data.str("serial_status"),
@@ -1151,7 +1149,7 @@ object JmTextParser {
             likes = likes,
             addTime = addTime,
             updateTime = updateTime,
-            tags = data.strList("tags"),
+            tags = data.strList("tags").map { unescapeHtmlEntities(it).trim() },
             chapters = chapters,
             relatedList = related,
         )
@@ -1162,7 +1160,7 @@ object JmTextParser {
         val paragraphs = splitHtmlParagraphs(rawContent)
         return JmNovelChapterContent(
             ncid = ncid,
-            title = data.str("name").ifEmpty { data.str("title") }.trim(),
+            title = unescapeHtmlEntities(data.str("name").ifEmpty { data.str("title") }).trim(),
             rawContent = rawContent,
             paragraphs = paragraphs,
         )
@@ -1170,15 +1168,38 @@ object JmTextParser {
 
     fun splitHtmlParagraphs(html: String): List<String> {
         if (html.isBlank()) return emptyList()
-        val pMatches = patternHtmlParagraph.findAll(html)
-            .map { htmlToPlainText(it.groupValues[1]).trim() }
-            .filter { it.isNotEmpty() }
-            .toList()
-        if (pMatches.isNotEmpty()) return pMatches
-        return htmlToPlainText(html)
-            .lines()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
+        val matches = patternHtmlParagraph.findAll(html).toList()
+        if (matches.isEmpty()) {
+            return htmlToPlainText(html)
+                .lines()
+                .map { it.replace('\u00A0', ' ').trim() }
+                .filter { it.isNotEmpty() }
+        }
+        val result = ArrayList<String>(matches.size)
+        var cursor = 0
+        for (m in matches) {
+            if (m.range.first > cursor) {
+                htmlToPlainText(html.substring(cursor, m.range.first))
+                    .lines()
+                    .map { it.replace('\u00A0', ' ').trim() }
+                    .filterTo(result) { it.isNotEmpty() }
+            }
+            val cleaned = htmlToPlainText(m.groupValues[1])
+                .lines()
+                .joinToString("\n") { it.replace('\u00A0', ' ').trim() }
+                .trim()
+            if (cleaned.isNotEmpty()) {
+                result.add(cleaned)
+            }
+            cursor = m.range.last + 1
+        }
+        if (cursor < html.length) {
+            htmlToPlainText(html.substring(cursor))
+                .lines()
+                .map { it.replace('\u00A0', ' ').trim() }
+                .filterTo(result) { it.isNotEmpty() }
+        }
+        return result
     }
 
     internal fun parseHtmlAlbumCards(html: String): List<JmAlbumSummary> {
@@ -1584,35 +1605,23 @@ object JmTextParser {
         }
     }
 
+    private val patternHtmlEntity = Regex("""&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z][a-zA-Z0-9]*);""")
+
     private fun unescapeHtmlEntities(input: String): String {
         if ('&' !in input) return input
-        val entityRegex = Regex("""&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);""")
-        return entityRegex.replace(input) { match ->
+        return patternHtmlEntity.replace(input) { match ->
             val token = match.groupValues[1]
             when {
                 token.startsWith("#x", ignoreCase = true) -> {
-                    token.substring(2).toIntOrNull(16)?.let { code ->
-                        if (Character.isValidCodePoint(code)) String(Character.toChars(code)) else match.value
-                    } ?: match.value
+                    token.substring(2).toIntOrNull(16)?.let(JmHtmlEntities::decodeNumeric) ?: match.value
                 }
                 token.startsWith('#') -> {
-                    token.substring(1).toIntOrNull()?.let { code ->
-                        if (Character.isValidCodePoint(code)) String(Character.toChars(code)) else match.value
-                    } ?: match.value
+                    token.substring(1).toIntOrNull()?.let(JmHtmlEntities::decodeNumeric) ?: match.value
                 }
-                else -> NAMED_ENTITIES[token] ?: match.value
+                else -> JmHtmlEntities.lookupNamed(token) ?: match.value
             }
         }
     }
-
-    private val NAMED_ENTITIES = mapOf(
-        "amp" to "&",
-        "lt" to "<",
-        "gt" to ">",
-        "quot" to "\"",
-        "apos" to "'",
-        "nbsp" to "\u00A0",
-    )
 
     private fun JsonElement.jsonPrimitiveContentOrNull(): String? =
         (this as? JsonPrimitive)?.takeUnless { this is JsonNull }?.contentOrNull
