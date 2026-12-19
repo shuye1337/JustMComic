@@ -144,7 +144,6 @@ fun ComicGridCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(shape)
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick,
@@ -293,8 +292,8 @@ fun ComicHorizontalCard(
     Column(
         modifier = modifier
             .width(126.dp)
-            .clip(shape)
-            .clickable(onClick = onClick),
+            .clickable(onClick = onClick)
+            .padding(bottom = 2.dp),
     ) {
         Box(
             modifier = Modifier
@@ -344,6 +343,7 @@ fun ComicHorizontalCard(
             fontWeight = FontWeight.SemiBold,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 2.dp),
         )
         if (album.author.isNotBlank()) {
             Text(
@@ -352,6 +352,7 @@ fun ComicHorizontalCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 2.dp),
             )
         }
     }
