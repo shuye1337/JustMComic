@@ -7,6 +7,8 @@
 
 基于 Jetpack Compose 和 Material 3 的 `某漫画网站` 第三方 Android 客户端。
 
+![JustMComic 应用截图展示](./docs/screenshots/showcase.jpg)
+
 ## 产品优势
 
 - **原生体验，没有多余干扰**：纯原生实现，无广告、无内置内容分发，数据全部保存在本地。
