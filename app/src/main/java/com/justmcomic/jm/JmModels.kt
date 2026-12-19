@@ -570,3 +570,12 @@ data class JmNovelChapterContent(
     val rawContent: String,
     val paragraphs: List<String>,
 )
+
+/**
+ * Light-novel listing or search result page from `/novels` or `/search_novels`.
+ */
+data class JmNovelPage(
+    val items: List<JmAlbumSummary>,
+    val total: Int,
+    val pageNumber: Int? = 1,
+)

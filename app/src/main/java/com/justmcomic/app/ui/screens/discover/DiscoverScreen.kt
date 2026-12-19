@@ -118,7 +118,7 @@ fun DiscoverScreen(
                     tint = MaterialTheme.colorScheme.primary,
                 )
                 Text(
-                    text = "搜索本子、作者、标签或车号 (如 427413)",
+                    text = "搜本子、小说、作者或车号",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -303,7 +303,7 @@ private fun HomePromoteTab(
             state.homePage == null || visibleSections.isEmpty() -> {
                 ExpressiveEmptyView(
                     title = "首页暂无推荐数据",
-                    subtitle = "可以刷新试试，或在设置中切换可用线路",
+                    subtitle = "下拉刷新试试，或去设置换条线路",
                     actionLabel = "刷新",
                     onActionClick = onRefresh,
                 )

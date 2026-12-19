@@ -39,6 +39,7 @@ fun PagedComicGrid(
     showRankBadges: Boolean = false,
     emptyTitle: String = "暂无内容",
     emptySubtitle: String = "试试更换筛选条件或稍后再试",
+    useItemImage: Boolean = false,
     gridState: LazyGridState = rememberLazyGridState(),
     headerContent: (LazyGridScope.() -> Unit)? = null,
 ) {
@@ -102,6 +103,7 @@ fun PagedComicGrid(
                             album = album,
                             rankNumber = if (showRankBadges) index + 1 else null,
                             isOfflineDownloaded = album.id in downloadedAlbumIds,
+                            useItemImage = useItemImage,
                             onClick = { onAlbumClick(album.id, album.name, album.author) },
                         )
                     }

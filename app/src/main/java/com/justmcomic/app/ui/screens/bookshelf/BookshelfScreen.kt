@@ -170,7 +170,7 @@ fun BookshelfScreen(
                     if (session == null || session!!.isExpired) {
                         ExpressiveEmptyView(
                             title = if (session?.isExpired == true) "登录状态已过期" else "尚未登录账号",
-                            subtitle = "登录后可同步云端收藏夹、切换目录并管理收藏本子",
+                            subtitle = "登录后查看云端收藏夹，切换目录或管理收藏",
                             icon = Icons.Rounded.Lock,
                             actionLabel = "立即登录",
                             onActionClick = onOpenLogin,
@@ -265,7 +265,7 @@ fun BookshelfScreen(
                     if (session == null || session!!.isExpired) {
                         ExpressiveEmptyView(
                             title = if (session?.isExpired == true) "登录状态已过期" else "尚未登录账号",
-                            subtitle = "登录后可查看正在追更的连载漫画列表",
+                            subtitle = "登录后查看正在追更的连载",
                             icon = Icons.Rounded.Lock,
                             actionLabel = "立即登录",
                             onActionClick = onOpenLogin,
@@ -281,7 +281,7 @@ fun BookshelfScreen(
                             )
                             trackingState.isEmpty -> ExpressiveEmptyView(
                                 title = "暂无追更记录",
-                                subtitle = "在本子详情页点击「追更」即可加入追更列表",
+                                subtitle = "在本子详情页点「追更」就会出现在这里",
                                 actionLabel = "刷新",
                                 onActionClick = { viewModel.trackingController.refresh() },
                             )
@@ -324,7 +324,7 @@ fun BookshelfScreen(
                     if (history.isEmpty()) {
                         ExpressiveEmptyView(
                             title = "暂无阅读历史",
-                            subtitle = "阅读任意本子后会自动记录进度以便下次续读",
+                            subtitle = "读过的本子会自动记下进度，方便下次接着看",
                             icon = Icons.Rounded.History,
                         )
                     } else {
@@ -365,7 +365,7 @@ fun BookshelfScreen(
                     if (offlineAlbums.isEmpty() && activeTasks.isEmpty()) {
                         ExpressiveEmptyView(
                             title = "暂无离线下载",
-                            subtitle = "在任意本子详情页点击「离线」即可缓存已解码页面，支持断网阅读",
+                            subtitle = "在详情页点「离线」缓存图片，没网也能看",
                             icon = Icons.Rounded.DownloadForOffline,
                         )
                     } else {
@@ -680,7 +680,7 @@ fun BookshelfScreen(
         AlertDialog(
             onDismissRequest = { confirmClearHistory = false },
             title = { Text("清空阅读历史？") },
-            text = { Text("此操作会清除所有本地阅读进度记录，且无法撤销。") },
+            text = { Text("确定清空所有本地阅读记录？清空后无法恢复。") },
             confirmButton = {
                 Button(
                     onClick = {

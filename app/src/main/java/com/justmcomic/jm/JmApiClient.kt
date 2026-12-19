@@ -709,6 +709,42 @@ class JmApiClient(
         return JmTextParser.parseApiNovelChapter(ncid, dataObj)
     }
 
+    override suspend fun getNovels(
+        orderBy: JmOrderBy,
+        time: JmTimeRange,
+        forceRefresh: Boolean,
+    ): JmNovelPage {
+        ensureInitialized()
+        val cacheKey = "novels:${orderBy.value}:${time.value}"
+        return cached(cacheKey, tier = JmCacheTier.LIST, forceRefresh = forceRefresh) {
+            val (_, elem) = requestApiElement(
+                path = API_NOVEL_LIST,
+                queryParams = mapOf(
+                    "o" to orderBy.value,
+                    "t" to time.value,
+                ),
+            )
+            JmTextParser.parseApiNovelPage(elem, pageNumber = 1)
+        }
+    }
+
+    override suspend fun searchNovels(
+        searchQuery: String,
+        forceRefresh: Boolean,
+    ): JmNovelPage {
+        ensureInitialized()
+        val cacheKey = "search_novels:$searchQuery"
+        return cached(cacheKey, tier = JmCacheTier.SEARCH, forceRefresh = forceRefresh) {
+            val (_, elem) = requestApiElement(
+                path = API_NOVEL_SEARCH,
+                queryParams = mapOf(
+                    "search_query" to searchQuery,
+                ),
+            )
+            JmTextParser.parseApiNovelPage(elem, pageNumber = 1)
+        }
+    }
+
     override suspend fun login(username: String, password: String): JmLoginResult {
         ensureInitialized()
         val reqCookies = cookiesMap.filterKeys { it != "AVS" }
@@ -1455,5 +1491,7 @@ class JmApiClient(
         const val API_TAGS_FAVORITE_UPDATE = "/tags_favorite_update"
         const val API_NOVEL = "/novel"
         const val API_NOVEL_CHAPTERS = "/novelchapters"
+        const val API_NOVEL_LIST = "/novels"
+        const val API_NOVEL_SEARCH = "/search_novels"
     }
 }

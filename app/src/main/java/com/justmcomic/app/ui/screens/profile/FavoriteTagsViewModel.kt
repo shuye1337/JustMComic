@@ -47,7 +47,7 @@ class FavoriteTagsViewModel(
                 isLoading = false,
                 error = UiErrorInfo(
                     title = "当前为网页模式",
-                    message = "收藏标签管理仅移动端 API 模式支持，可在网络设置中切换为 API 模式。",
+                    message = "管理收藏标签需要切换到 API 模式（网络设置里可改）。",
                 ),
             )
             return
@@ -57,7 +57,7 @@ class FavoriteTagsViewModel(
                 isLoading = false,
                 error = UiErrorInfo(
                     title = if (session?.isExpired == true) "登录状态已过期" else "尚未登录账号",
-                    message = "请先登录账号以管理云端收藏标签。",
+                    message = "请先登录再管理收藏标签。",
                     isAuthExpired = true,
                 ),
             )

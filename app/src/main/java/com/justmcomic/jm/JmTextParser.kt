@@ -512,7 +512,8 @@ object JmTextParser {
                     JmCategoryRef(it.str("id"), it.str("title"))
                 },
                 tags = obj.strList("tags"),
-                latestEp = obj.strOrNull("latest_ep"),
+                latestEp = obj.strOrNull("latest_ep")?.takeIf { it.isNotBlank() }
+                    ?: obj.strOrNull("last_chapter_title")?.takeIf { it.isNotBlank() },
                 latestEpAid = obj.strOrNull("latest_ep_aid"),
                 updateAt = obj.strOrNull("update_at")?.toLongOrNull(),
                 likes = obj.strOrNull("likes"),
@@ -1164,6 +1165,39 @@ object JmTextParser {
             rawContent = rawContent,
             paragraphs = paragraphs,
         )
+    }
+
+    fun parseApiNovelPage(elem: JsonElement, pageNumber: Int? = 1): JmNovelPage {
+        fun normalize(arr: JsonArray): List<JmAlbumSummary> =
+            parseApiSummaryList(arr).map { item ->
+                item.copy(
+                    name = unescapeHtmlEntities(item.name).trim(),
+                    author = unescapeHtmlEntities(item.author).trim(),
+                )
+            }
+        return when (elem) {
+            is JsonArray -> {
+                val items = normalize(elem)
+                JmNovelPage(
+                    items = items,
+                    total = items.size,
+                    pageNumber = pageNumber,
+                )
+            }
+            is JsonObject -> {
+                val listArr = (elem["list"] as? JsonArray)
+                    ?: (elem["content"] as? JsonArray)
+                    ?: JsonArray(emptyList())
+                val items = normalize(listArr)
+                val total = elem.intOrNull("total") ?: items.size
+                JmNovelPage(
+                    items = items,
+                    total = total,
+                    pageNumber = pageNumber,
+                )
+            }
+            else -> JmNovelPage(items = emptyList(), total = 0, pageNumber = pageNumber)
+        }
     }
 
     fun splitHtmlParagraphs(html: String): List<String> {

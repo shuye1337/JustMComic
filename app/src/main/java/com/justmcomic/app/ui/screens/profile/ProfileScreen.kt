@@ -115,7 +115,7 @@ fun ProfileScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("未登录账号", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "登录后解锁云端收藏、发表评论与每日签到",
+                                text = "登录后可用云端收藏、评论和每日签到",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -337,7 +337,7 @@ fun ProfileScreen(
             ) {
                 Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("打开完整设置中心")
+                Text("打开全部设置")
             }
         }
     }
@@ -361,7 +361,7 @@ fun ProfileScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     when {
-                        profileDetail.isLoading && profile == null -> Text("正在读取最新资料…")
+                        profileDetail.isLoading && profile == null -> Text("正在更新资料…")
                         profile == null -> Text(profileDetail.errorMessage ?: "暂无详细资料")
                         else -> {
                             val entries = buildList {
@@ -407,7 +407,7 @@ fun ProfileScreen(
         AlertDialog(
             onDismissRequest = { showLogoutDialog = false },
             title = { Text("确认退出登录？") },
-            text = { Text("退出后将清除本地保存的会话 Cookie，但会保留你的本地阅读历史与离线章节。") },
+            text = { Text("退出会清除本地登录状态，但保留阅读记录和离线缓存。") },
             confirmButton = {
                 Button(
                     onClick = {

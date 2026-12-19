@@ -16,6 +16,7 @@ object ProfileRoute
 data class SearchRoute(
     val initialQuery: String = "",
     val initialTarget: String = JmSearchTarget.SITE.name,
+    val initialNovelMode: Boolean = false,
 )
 
 @Serializable

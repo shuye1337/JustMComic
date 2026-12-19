@@ -284,6 +284,17 @@ interface JmClient {
         lang: String? = null,
     ): JmNovelChapterContent
 
+    suspend fun getNovels(
+        orderBy: JmOrderBy = JmOrderBy.LATEST,
+        time: JmTimeRange = JmTimeRange.ALL,
+        forceRefresh: Boolean = false,
+    ): JmNovelPage
+
+    suspend fun searchNovels(
+        searchQuery: String,
+        forceRefresh: Boolean = false,
+    ): JmNovelPage
+
     // ==================== Account / Favorites / Comments / Daily ====================
 
     suspend fun login(username: String, password: String): JmLoginResult

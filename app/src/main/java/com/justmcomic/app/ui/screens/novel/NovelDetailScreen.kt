@@ -368,7 +368,7 @@ private fun NovelDetailBody(
             item(key = "empty_chapters") {
                 ExpressiveEmptyView(
                     title = "暂无可读章节",
-                    subtitle = "该小说暂未发布章节内容",
+                    subtitle = "这部小说还没有章节",
                 )
             }
         } else {

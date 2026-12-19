@@ -146,7 +146,7 @@ fun FavoriteTagsScreen(
                         if (state.tags.isEmpty()) {
                             ExpressiveEmptyView(
                                 title = "暂无收藏标签",
-                                subtitle = "添加常用标签后，可在此一键点击搜索",
+                                subtitle = "加上常用标签，点一下就能搜",
                                 icon = Icons.Rounded.Sell,
                             )
                         } else {

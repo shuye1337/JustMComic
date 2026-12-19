@@ -42,8 +42,8 @@ data class UiErrorInfo(
 object JmErrorMapper {
     fun map(error: Throwable): UiErrorInfo = when (error) {
         is JmAuthExpiredException -> UiErrorInfo(
-            title = "需要登录或会话已过期",
-            message = error.message ?: "请先登录账号后再执行此操作。",
+            title = "登录已过期",
+            message = error.message ?: "请先登录再继续。",
             isAuthExpired = true,
         )
         is JmMissingContentException -> UiErrorInfo(
@@ -52,24 +52,24 @@ object JmErrorMapper {
             isMissingContent = true,
         )
         is JmRetryExhaustedException -> UiErrorInfo(
-            title = "所有可用节点请求失败",
+            title = "所有节点都失败了",
             message = buildString {
-                append("已尝试 ${error.errors.size} 次连接仍未能成功。")
+                append("尝试了 ${error.errors.size} 次，都没连上。")
                 error.errors.lastOrNull()?.error?.message?.let { last ->
                     append("\n最近错误：$last")
                 }
             },
         )
         else -> UiErrorInfo(
-            title = "请求出现异常",
-            message = error.message ?: "未知网络或解析错误，请稍后重试。",
+            title = "请求出错",
+            message = error.message ?: "网络或数据解析出错，稍后再试。",
         )
     }
 }
 
 @Composable
 fun ExpressiveLoadingView(
-    message: String = "正在加载精彩内容…",
+    message: String = "加载中…",
     modifier: Modifier = Modifier,
 ) {
     Box(

@@ -61,6 +61,7 @@ import com.justmcomic.app.ui.screens.promote.PromoteListScreen
 import com.justmcomic.app.ui.screens.promote.PromoteListViewModel
 import com.justmcomic.app.ui.screens.reader.ReaderScreen
 import com.justmcomic.app.ui.screens.reader.ReaderViewModel
+import com.justmcomic.app.ui.screens.search.SearchContentMode
 import com.justmcomic.app.ui.screens.search.SearchScreen
 import com.justmcomic.app.ui.screens.search.SearchViewModel
 import com.justmcomic.app.ui.screens.settings.SettingsScreen
@@ -266,6 +267,11 @@ fun JustMComicNavHost(
                                 SearchViewModel(
                                     initialQuery = args.initialQuery,
                                     initialTarget = target,
+                                    initialMode = if (args.initialNovelMode) {
+                                        SearchContentMode.NOVEL
+                                    } else {
+                                        SearchContentMode.COMIC
+                                    },
                                     clientManager = container.jmClientManager,
                                     searchHistoryRepository = container.searchHistoryRepository,
                                     offlineDownloadManager = container.offlineDownloadManager,
@@ -277,6 +283,9 @@ fun JustMComicNavHost(
                             onBack = { navController.popBackStack() },
                             onOpenAlbum = { albumId, title, author ->
                                 navController.navigate(AlbumDetailRoute(albumId, title, author))
+                            },
+                            onOpenNovel = { novelId, title, author, cover ->
+                                navController.navigate(NovelDetailRoute(novelId, title, author, cover))
                             },
                             onOpenLogin = { navController.navigate(LoginRoute) },
                             onOpenNetworkSettings = { navController.navigate(SettingsRoute) },

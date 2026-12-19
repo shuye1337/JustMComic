@@ -240,7 +240,7 @@ fun ReaderScreen(
     ) {
         when {
             state.isLoading -> {
-                ExpressiveLoadingView(message = "正在解码还原漫画页面…")
+                ExpressiveLoadingView(message = "正在加载页面…")
             }
             state.error != null -> {
                 ExpressiveErrorView(

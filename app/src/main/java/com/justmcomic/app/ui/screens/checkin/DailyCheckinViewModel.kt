@@ -45,7 +45,7 @@ class DailyCheckinViewModel(
                 isLoading = false,
                 error = UiErrorInfo(
                     title = "需要登录",
-                    message = "每日签到需先登录账号以关联你的 UID。",
+                    message = "请先登录再签到。",
                     isAuthExpired = true,
                 ),
             )

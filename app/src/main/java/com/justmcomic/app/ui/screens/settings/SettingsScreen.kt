@@ -273,7 +273,7 @@ fun SettingsScreen(
 
                     ListItem(
                         headlineContent = { Text("客户端内存响应缓存") },
-                        supportingContent = { Text("缓存详情/搜索页以加速往返切换") },
+                        supportingContent = { Text("缓存详情和搜索结果，来回切换更快") },
                         trailingContent = {
                             Switch(
                                 checked = settings.enableClientCache,
@@ -327,7 +327,7 @@ fun SettingsScreen(
 
                     ListItem(
                         headlineContent = { Text("AMOLED 纯黑深色背景") },
-                        supportingContent = { Text("深色模式下使用纯黑底色节省 OLED 功耗") },
+                        supportingContent = { Text("深色模式用纯黑底色，OLED 屏幕更省电") },
                         trailingContent = {
                             Switch(
                                 checked = settings.useAmoledDark,
@@ -394,7 +394,7 @@ fun SettingsScreen(
                 SettingsGroupCard(title = "缓存与存储") {
                     ListItem(
                         headlineContent = { Text("清空接口内存缓存") },
-                        supportingContent = { Text("强制重新拉取最新推荐与详情数据") },
+                        supportingContent = { Text("清除后重新获取推荐和详情数据") },
                         leadingContent = { Icon(Icons.Rounded.CleaningServices, contentDescription = null) },
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                         modifier = Modifier.clickable(onClick = viewModel::clearClientMemoryCache),
@@ -508,7 +508,7 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { confirmClearOffline = false },
             title = { Text("清空所有离线下载？") },
-            text = { Text("将删除所有已下载的漫画图片文件与离线记录，不可恢复。") },
+            text = { Text("会删除所有已下载的图片和记录，无法恢复。") },
             confirmButton = {
                 Button(
                     onClick = {

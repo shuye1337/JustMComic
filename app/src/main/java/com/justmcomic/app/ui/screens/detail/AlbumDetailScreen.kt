@@ -542,7 +542,7 @@ fun AlbumDetailScreen(
                                         style = MaterialTheme.typography.titleSmall,
                                     )
                                     Text(
-                                        text = "点击展开全部评论、剧透与嵌套回复",
+                                        text = "展开全部评论、剧透标记和回复",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -756,7 +756,7 @@ fun AlbumDetailScreen(
                     }
                 } else if (state.folders.isEmpty()) {
                     Text(
-                        text = "暂无自定义收藏夹，请先在「书架 -> 收藏」中创建目录。",
+                        text = "还没有收藏夹，去「书架 → 收藏」里新建一个吧。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

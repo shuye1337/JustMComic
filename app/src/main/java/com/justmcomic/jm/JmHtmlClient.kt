@@ -474,6 +474,21 @@ class JmHtmlClient(
         throw UnsupportedOperationException("禁漫小说章节仅移动端 API 客户端支持")
     }
 
+    override suspend fun getNovels(
+        orderBy: JmOrderBy,
+        time: JmTimeRange,
+        forceRefresh: Boolean,
+    ): JmNovelPage {
+        throw UnsupportedOperationException("小说列表仅支持 API 模式，请在设置中切换")
+    }
+
+    override suspend fun searchNovels(
+        searchQuery: String,
+        forceRefresh: Boolean,
+    ): JmNovelPage {
+        throw UnsupportedOperationException("小说搜索仅支持 API 模式，请在设置中切换")
+    }
+
     override suspend fun login(username: String, password: String): JmLoginResult {
         ensureInitialized()
         val reqCookies = cookiesMap.filterKeys { it != "AVS" }
