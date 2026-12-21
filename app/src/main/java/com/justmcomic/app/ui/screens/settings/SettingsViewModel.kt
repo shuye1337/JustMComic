@@ -11,6 +11,7 @@ import com.justmcomic.app.data.model.NetworkDispatchMode
 import com.justmcomic.app.data.model.ProxyType
 import com.justmcomic.app.data.model.ReaderMode
 import com.justmcomic.app.data.model.ThemeMode
+import com.justmcomic.app.data.model.ThemePalette
 import com.justmcomic.app.data.network.JmClientManager
 import com.justmcomic.app.data.repository.SettingsRepository
 import kotlinx.coroutines.Dispatchers
@@ -171,6 +172,10 @@ class SettingsViewModel(
 
     fun setUseDynamicColor(enabled: Boolean) {
         settingsRepository.update { it.copy(useDynamicColor = enabled) }
+    }
+
+    fun setThemePalette(palette: ThemePalette) {
+        settingsRepository.update { it.copy(themePalette = palette) }
     }
 
     fun setThemeMode(mode: ThemeMode) {

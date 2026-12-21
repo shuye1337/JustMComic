@@ -95,6 +95,7 @@ import com.justmcomic.jm.JmCategory
 import com.justmcomic.jm.JmOrderBy
 import com.justmcomic.jm.JmSearchTarget
 import com.justmcomic.jm.JmTimeRange
+import kotlinx.coroutines.delay
 import java.util.Calendar
 
 private enum class FilterAccordionSection {
@@ -136,6 +137,8 @@ fun SearchScreen(
     var showFilterMenu by remember { mutableStateOf(false) }
     var showSyntaxTips by remember { mutableStateOf(false) }
     var clipboardText by remember { mutableStateOf<String?>(null) }
+    var lastPasteClipKey by remember { mutableStateOf<String?>(null) }
+    var pasteBubbleExpired by remember { mutableStateOf(false) }
     var pendingExplosion by remember { mutableStateOf<ClipboardExplosionResult?>(null) }
     val focusRequester = remember { FocusRequester() }
 
@@ -148,6 +151,10 @@ fun SearchScreen(
                 ?.toString()
         }.getOrNull()
         clipboardText = text
+        if (text != lastPasteClipKey) {
+            lastPasteClipKey = text
+            pasteBubbleExpired = false
+        }
     }
 
     DisposableEffect(context, lifecycleOwner) {
@@ -189,6 +196,14 @@ fun SearchScreen(
         ClipboardNumberExtractor.hasAnyDigit(clipboardText)
     }
     val showResults = hasSubmitted || (mode == SearchContentMode.NOVEL && browsingNovels)
+    val shouldShowPasteButton = hasClipboardDigits && !showResults && !pasteBubbleExpired
+
+    LaunchedEffect(shouldShowPasteButton, clipboardText, pendingExplosion) {
+        if (shouldShowPasteButton && pendingExplosion == null) {
+            delay(5_000L)
+            pasteBubbleExpired = true
+        }
+    }
     val isNovelMode = mode == SearchContentMode.NOVEL
     val hasActiveFilters = if (isNovelMode) {
         !hasSubmitted && filter.hasActiveNovelFilters
@@ -409,7 +424,7 @@ fun SearchScreen(
             StickyPasteMenuButton(
                 hasActiveFilters = hasActiveFilters,
                 activeFilterCount = activeFilterCount,
-                showPasteButton = hasClipboardDigits,
+                showPasteButton = shouldShowPasteButton,
                 onMenuClick = { showFilterMenu = true },
                 onPasteClick = {
                     refreshClipboard()

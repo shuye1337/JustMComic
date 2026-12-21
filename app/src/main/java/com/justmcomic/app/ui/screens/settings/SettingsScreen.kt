@@ -1,8 +1,12 @@
 package com.justmcomic.app.ui.screens.settings
 
 import android.os.Build
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,10 +18,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.DeleteForever
@@ -54,6 +60,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.input.KeyboardType
@@ -64,6 +71,8 @@ import com.justmcomic.app.data.model.NetworkDispatchMode
 import com.justmcomic.app.data.model.ProxyType
 import com.justmcomic.app.data.model.ReaderMode
 import com.justmcomic.app.data.model.ThemeMode
+import com.justmcomic.app.data.model.ThemePalette
+import com.justmcomic.app.ui.theme.themePalettePreviewColors
 import com.justmcomic.app.ui.components.ExpressiveMorphingLoadingIndicator
 import java.util.Locale
 
@@ -291,7 +300,7 @@ fun SettingsScreen(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         ListItem(
                             headlineContent = { Text("系统壁纸动态取色 (Dynamic Color)") },
-                            supportingContent = { Text("关闭则使用 Coral Rose 定制主题色") },
+                            supportingContent = { Text("关闭后可选择预设主题配色") },
                             trailingContent = {
                                 Switch(
                                     checked = settings.useDynamicColor,
@@ -299,6 +308,15 @@ fun SettingsScreen(
                                 )
                             },
                             colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = !settings.useDynamicColor || Build.VERSION.SDK_INT < Build.VERSION_CODES.S,
+                    ) {
+                        ThemePaletteSelector(
+                            selectedPalette = settings.themePalette,
+                            onSelectPalette = viewModel::setThemePalette,
                         )
                     }
 
@@ -521,6 +539,93 @@ fun SettingsScreen(
                 TextButton(onClick = { confirmClearOffline = false }) { Text("取消") }
             },
         )
+    }
+}
+
+@Composable
+private fun ThemePaletteSelector(
+    selectedPalette: ThemePalette,
+    onSelectPalette: (ThemePalette) -> Unit,
+) {
+    val options = remember {
+        listOf(
+            ThemePalette.CORAL_ROSE to "默认",
+            ThemePalette.TEAL_BLUE to "青蓝",
+            ThemePalette.AMBER to "橙黄",
+            ThemePalette.GREEN to "绿色",
+            ThemePalette.NEUTRAL to "灰色",
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text("主题配色", style = MaterialTheme.typography.labelLarge)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            options.forEach { (palette, label) ->
+                val isSelected = selectedPalette == palette
+                val (primaryColor, containerColor) = themePalettePreviewColors(palette)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onSelectPalette(palette) }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(containerColor)
+                            .then(
+                                if (isSelected) {
+                                    Modifier.border(2.dp, primaryColor, CircleShape)
+                                } else {
+                                    Modifier.border(
+                                        1.dp,
+                                        MaterialTheme.colorScheme.outlineVariant,
+                                        CircleShape,
+                                    )
+                                }
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(primaryColor),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "已选中",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(14.dp),
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 

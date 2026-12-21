@@ -39,6 +39,7 @@ class MainActivity : ComponentActivity() {
                 JustMComicTheme(
                     themeMode = settings.themeMode,
                     dynamicColor = settings.useDynamicColor,
+                    themePalette = settings.themePalette,
                     useAmoledDark = settings.useAmoledDark,
                 ) {
                     JustMComicNavHost(container = container)

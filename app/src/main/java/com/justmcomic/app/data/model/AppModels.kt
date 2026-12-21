@@ -18,6 +18,15 @@ enum class ThemeMode {
 }
 
 @Serializable
+enum class ThemePalette {
+    CORAL_ROSE,
+    TEAL_BLUE,
+    AMBER,
+    GREEN,
+    NEUTRAL,
+}
+
+@Serializable
 enum class ReaderMode {
     VERTICAL_WEBTOON,
     PAGED_L2R,
@@ -48,6 +57,7 @@ data class AppSettings(
     val language: String = "TW",
     val enableClientCache: Boolean = true,
     val useDynamicColor: Boolean = true,
+    val themePalette: ThemePalette = ThemePalette.CORAL_ROSE,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val useAmoledDark: Boolean = false,
     val defaultReaderMode: ReaderMode = ReaderMode.VERTICAL_WEBTOON,
